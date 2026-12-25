@@ -59,7 +59,7 @@ Yol Haritası
 
 Lisans
 
-MIT
+GPL
 
 ### AppImage otomatik keşfi
 
