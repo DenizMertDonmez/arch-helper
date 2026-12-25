@@ -80,3 +80,22 @@ Yıldız sayısı bir deponun resmî olduğunu kanıtlamaz. Otomatik bulunan
 eşlemeleri güncelleme öncesinde kontrol edin. GitHub dışında barındırılan
 zsync adreslerinden GitHub deposu çıkarılamaz. Sayısal sürüm veya uygun
 GitHub Release dosyası bulunamazsa sağlayıcı hata bildirir.
+
+### Etkileşimli terminal arayüzü
+
+`cargo run -p arch-helper-tui` ile başlatın. Sağlayıcı sonuçları tarama
+sürerken listeye eklenir. Ok tuşları veya `j/k` ile gezinip `Space` ile
+seçimi değiştirin. `a` tüm paketlerin seçimini değiştirir. `Tab` kaynaklar
+arasında filtreler, `r` yeniden tarar, `e` tarama hatalarını gösterir,
+`q` veya `Esc` çıkar.
+
+Pacman paketleri birlikte seçilir çünkü Arch tam sistem yükseltmesi
+gerektirir. `Enter` veya `u` komut önizlemesini açar. Onay için `y` veya
+`Enter`, iptal için `n` veya `Esc` kullanın. Güncellemeler sırayla
+çalıştırılır ve ilk başarısız komutta durur. Terminal çıktısını ve parola
+istemlerini normal terminalde görebilirsiniz. Enter'a bastıktan sonra
+arayüz yeniden tarama yapar.
+
+AppImage sağlayıcısı son beş GitHub yayını arasından AppImage dosyası
+içeren en yeni kararlı yayını seçer. Uygun yayın yoksa güncelleme
+listelemez.

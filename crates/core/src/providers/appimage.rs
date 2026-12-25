@@ -18,13 +18,40 @@ use crate::{
 pub struct AppImageProvider {
     config: AppImageConfig,
     // Yalnızca son başarılı denetimde bulunan indirme adresleri kullanılır.
-    downloads: Mutex<HashMap<String, (String, String, String)>>,
+    downloads: Mutex<HashMap<String, (String, String, String, String)>>,
 }
 
 #[derive(Deserialize)]
 struct Release {
     assets: Vec<Asset>,
     tag_name: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct ListedRelease {
+    #[serde(default)]
+    draft: bool,
+    #[serde(default)]
+    prerelease: bool,
+    #[serde(flatten)]
+    release: Release,
+}
+
+fn newest_appimage_release(releases: Vec<ListedRelease>) -> Option<Release> {
+    // GitHub releases listesinin sırası en yeni yayından başlar.
+    releases
+        .into_iter()
+        .find(|entry| {
+            !entry.draft
+                && !entry.prerelease
+                && entry.release.assets.iter().any(|asset| {
+                    asset
+                        .name
+                        .rsplit_once('.')
+                        .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("appimage"))
+                })
+        })
+        .map(|entry| entry.release)
 }
 
 #[derive(Deserialize)]
@@ -208,13 +235,13 @@ impl AppImageProvider {
         })
     }
 
-    async fn release(repo: &str) -> Result<Release, CoreError> {
+    async fn release(repo: &str) -> Result<Option<Release>, CoreError> {
         if !discovery::valid_repo(repo) {
             return Err(CoreError::InvalidConfig(format!(
                 "geçersiz GitHub deposu: {repo}"
             )));
         }
-        let url = format!("https://api.github.com/repos/{repo}/releases/latest");
+        let url = format!("https://api.github.com/repos/{repo}/releases?per_page=5");
         let body = CommandRunner::new(Duration::from_secs(60))
             .run_ok(
                 "curl",
@@ -233,10 +260,12 @@ impl AppImageProvider {
                 ],
             )
             .await?;
-        serde_json::from_str(&body).map_err(|error| CoreError::Parse {
-            provider: "appimage",
-            message: format!("{repo}: {error}"),
-        })
+        let releases: Vec<ListedRelease> =
+            serde_json::from_str(&body).map_err(|error| CoreError::Parse {
+                provider: "appimage",
+                message: format!("{repo}: {error}"),
+            })?;
+        Ok(newest_appimage_release(releases))
     }
 }
 
@@ -538,12 +567,20 @@ impl PackageProvider for AppImageProvider {
                 provider: "appimage",
                 message: format!("{repo}: sürüm yanıtı bulunamadı"),
             })?;
+            let Some(release) = release.as_ref() else {
+                continue;
+            };
             if let Some((new_version, url, asset_name)) =
                 select_asset(&local, release, needs_metadata.then_some(name.as_str()))?
             {
                 downloads.insert(
                     id.clone(),
-                    (new_version.clone(), url.to_owned(), asset_name.to_owned()),
+                    (
+                        new_version.clone(),
+                        url.to_owned(),
+                        asset_name.to_owned(),
+                        repo.clone(),
+                    ),
                 );
                 items.push(UpdateItem {
                     name,
@@ -566,6 +603,14 @@ impl PackageProvider for AppImageProvider {
         Ok(items)
     }
 
+    fn item_origin(&self, item: &UpdateItem) -> Option<String> {
+        self.downloads
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .get(&item.id)
+            .map(|(_, _, _, repo)| repo.clone())
+    }
+
     fn build_update_command(&self, items: &[UpdateItem]) -> CommandSpec {
         let downloads = self
             .downloads
@@ -577,7 +622,7 @@ impl PackageProvider for AppImageProvider {
             .iter()
             .filter(|item| item.source == PackageSource::AppImage)
         {
-            let Some((version, url, name)) = downloads.get(&item.id) else {
+            let Some((version, url, name, _)) = downloads.get(&item.id) else {
                 return CommandSpec::noop();
             };
             if item.new_version.as_ref() != Some(version) {
@@ -635,6 +680,23 @@ mod tests {
                     "https://github.com/example/app/releases/download/v2/App.AppImage".into(),
             }],
         }
+    }
+
+    #[test]
+    fn picks_latest_stable_release_with_appimage() -> Result<(), serde_json::Error> {
+        let releases: Vec<ListedRelease> = serde_json::from_str(
+            r#"[
+            {"tag_name":"v4.0","assets":[]},
+            {"tag_name":"v3.0","prerelease":true,"assets":[{"name":"App-3.0.AppImage","browser_download_url":"https://github.com/a/b"}]},
+            {"tag_name":"v2.0","assets":[{"name":"App-2.0.AppImage","browser_download_url":"https://github.com/a/b"}]},
+            {"tag_name":"v1.0","assets":[{"name":"App-1.0.AppImage","browser_download_url":"https://github.com/a/b"}]}
+        ]"#,
+        )?;
+        let selected = newest_appimage_release(releases).and_then(|release| release.tag_name);
+        assert_eq!(selected.as_deref(), Some("v2.0"));
+        let empty: Vec<ListedRelease> = serde_json::from_str(r#"[{"assets":[]}]"#)?;
+        assert!(newest_appimage_release(empty).is_none());
+        Ok(())
     }
 
     #[test]
@@ -746,6 +808,7 @@ mod tests {
                     "2.0".into(),
                     "https://github.com/example/app".into(),
                     "App-2.0.AppImage".into(),
+                    "example/app".into(),
                 ),
             );
         let command = provider.build_update_command(std::slice::from_ref(&item));

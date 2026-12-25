@@ -14,4 +14,9 @@ pub trait PackageProvider: Send + Sync {
     async fn check_updates(&self) -> Result<Vec<UpdateItem>, CoreError>;
 
     fn build_update_command(&self, items: &[UpdateItem]) -> CommandSpec;
+
+    /// Sağlayıcının paket için bildirebildiği kaynak bilgisi.
+    fn item_origin(&self, _item: &UpdateItem) -> Option<String> {
+        None
+    }
 }
