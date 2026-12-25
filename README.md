@@ -60,3 +60,23 @@ Yol Haritası
 Lisans
 
 MIT
+
+### AppImage otomatik keşfi
+
+Sağlayıcı, yapılandırılan AppImage dizinindeki normal dosyaları tarar.
+`appimage.repos` eşlemeleri önceliklidir. Eşleme yoksa ELF
+`.upd_info` bölümündeki GitHub deposu kullanılır. Depo bulunamazsa
+GitHub aramasında adla eşleşen, çatallanmadığı ve arşivlenmediği bildirilen
+depolar yıldız sayısına göre değerlendirilir. Bulunan eşlemeler
+`$XDG_CACHE_HOME/arch-helper/discovered_repos.json` dosyasına, değişken
+tanımlı değilse `~/.cache/arch-helper/discovered_repos.json` dosyasına yazılır.
+Yanlış eşlemeler manuel yapılandırmayla geçersiz kılınabilir.
+
+Sürüm önce dosya adından okunur. Dosya adı sürümsüzse SquashFS içindeki
+`X-AppImage-Version` alanı için `unsquashfs` kullanılır. AppImage dosyası
+çalıştırılmaz. GitHub sorguları ve indirme için `curl` gerekir.
+
+Yıldız sayısı bir deponun resmî olduğunu kanıtlamaz. Otomatik bulunan
+eşlemeleri güncelleme öncesinde kontrol edin. GitHub dışında barındırılan
+zsync adreslerinden GitHub deposu çıkarılamaz. Sayısal sürüm veya uygun
+GitHub Release dosyası bulunamazsa sağlayıcı hata bildirir.

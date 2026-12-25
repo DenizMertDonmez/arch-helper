@@ -1,17 +1,419 @@
-use async_trait::async_trait;
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::Duration;
 
+use async_trait::async_trait;
+use serde::Deserialize;
+
+mod discovery;
+
+use super::in_path;
 use crate::config::AppImageConfig;
-use crate::{CommandSpec, CoreError, PackageProvider, UpdateItem};
+use crate::{
+    CommandRunner, CommandSpec, CoreError, PackageProvider, PackageSource, PrivilegeLevel,
+    UpdateItem,
+};
 
 pub struct AppImageProvider {
     config: AppImageConfig,
+    // Yalnızca son başarılı denetimde bulunan indirme adresleri kullanılır.
+    downloads: Mutex<HashMap<String, (String, String, String)>>,
+}
+
+#[derive(Deserialize)]
+struct Release {
+    assets: Vec<Asset>,
+    tag_name: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct Asset {
+    name: String,
+    browser_download_url: String,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct VersionedName {
+    version: Vec<u64>,
+    text: String,
+    prefix: String,
+    suffix: String,
+}
+
+impl VersionedName {
+    /// Dosya adındaki ilk noktalı sayısal sürümü bulur. Mimari eki korunur.
+    fn parse(name: &str) -> Option<Self> {
+        let (stem, extension) = name.rsplit_once('.')?;
+        if !extension.eq_ignore_ascii_case("appimage") {
+            return None;
+        }
+        let bytes = stem.as_bytes();
+        for start in 0..bytes.len() {
+            if !bytes[start].is_ascii_digit() {
+                continue;
+            }
+            let mut prefix_end = start;
+            if start > 0 && matches!(bytes[start - 1], b'v' | b'V') {
+                prefix_end -= 1;
+            }
+            if prefix_end > 0 && !matches!(bytes[prefix_end - 1], b'-' | b'_' | b' ' | b'.') {
+                continue;
+            }
+            let mut end = start;
+            while end < bytes.len() && (bytes[end].is_ascii_digit() || bytes[end] == b'.') {
+                end += 1;
+            }
+            // Uzantıdan önceki ayırıcı nokta sürüme dahil değildir.
+            while end > start && bytes[end - 1] == b'.' {
+                end -= 1;
+            }
+            let text = &stem[start..end];
+            let Some(version) = text
+                .split('.')
+                .map(|part| part.parse::<u64>().ok())
+                .collect::<Option<Vec<_>>>()
+            else {
+                continue;
+            };
+            if version.len() < 2 {
+                continue;
+            }
+            return Some(Self {
+                version,
+                text: text.to_owned(),
+                prefix: stem[..prefix_end].to_ascii_lowercase(),
+                suffix: stem[end..].to_ascii_lowercase(),
+            });
+        }
+        None
+    }
+
+    fn same_variant(&self, other: &Self, metadata_version: bool) -> bool {
+        if !metadata_version {
+            return self.prefix == other.prefix && self.suffix == other.suffix;
+        }
+        let trim = |s: &str| s.trim_end_matches(['-', '_', ' ', '.']).to_owned();
+        let suffix = other.suffix.as_str();
+        let native = match std::env::consts::ARCH {
+            "x86_64" => ["x86_64", "amd64"].as_slice(),
+            "aarch64" => ["aarch64", "arm64"].as_slice(),
+            _ => [std::env::consts::ARCH, ""].as_slice(),
+        };
+        trim(&self.prefix) == trim(&other.prefix)
+            && (suffix.is_empty()
+                || native.iter().any(|arch| {
+                    !arch.is_empty() && suffix.split(['-', '_', '.']).any(|part| part == *arch)
+                })
+                || native
+                    .iter()
+                    .any(|arch| !arch.is_empty() && suffix.ends_with(arch)))
+    }
+
+    fn newer_than(&self, other: &Self) -> bool {
+        let length = self.version.len().max(other.version.len());
+        (0..length)
+            .map(|i| self.version.get(i).copied().unwrap_or(0))
+            .cmp((0..length).map(|i| other.version.get(i).copied().unwrap_or(0)))
+            .is_gt()
+    }
 }
 
 impl AppImageProvider {
     pub fn new(config: AppImageConfig) -> Self {
-        Self { config }
+        Self {
+            config,
+            downloads: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn repo_for(&self, filename: &str) -> Option<&str> {
+        self.config
+            .repos
+            .iter()
+            .filter(|(name, _)| {
+                if name.is_empty() {
+                    return false;
+                }
+                let lower = filename.to_ascii_lowercase();
+                let name = name.to_ascii_lowercase();
+                lower
+                    .strip_prefix(&name)
+                    .is_some_and(|rest| rest.is_empty() || rest.starts_with(['-', '_', ' ', '.']))
+            })
+            .max_by_key(|(name, _)| name.len())
+            .map(|(_, repo)| repo.as_str())
+    }
+
+    async fn desktop_metadata(
+        path: &Path,
+        offset: Option<u64>,
+    ) -> Result<discovery::Desktop, CoreError> {
+        let Some(offset) = offset else {
+            return Ok(discovery::Desktop::default());
+        };
+        if !in_path("unsquashfs") {
+            return Ok(discovery::Desktop::default());
+        }
+        let path = path.to_str().ok_or_else(|| CoreError::Parse {
+            provider: "appimage",
+            message: "dosya yolu UTF-8 değil".into(),
+        })?;
+        let offset = offset.to_string();
+        let output = CommandRunner::new(Duration::from_secs(60))
+            .run_ok("unsquashfs", &["-cat", "-o", &offset, path, "*.desktop"])
+            .await?;
+        Ok(discovery::desktop(&output))
+    }
+
+    async fn discover_repo(name: &str) -> Result<String, CoreError> {
+        let query = format!("{name} in:name fork:false archived:false");
+        let output = CommandRunner::new(Duration::from_secs(60))
+            .run_ok(
+                "curl",
+                &[
+                    "--fail",
+                    "--silent",
+                    "--show-error",
+                    "--location",
+                    "--get",
+                    "--header",
+                    "Accept: application/vnd.github+json",
+                    "--user-agent",
+                    "arch-helper",
+                    "--max-time",
+                    "60",
+                    "--data-urlencode",
+                    &format!("q={query}"),
+                    "--data-urlencode",
+                    "sort=stars",
+                    "--data-urlencode",
+                    "order=desc",
+                    "--data-urlencode",
+                    "per_page=100",
+                    "https://api.github.com/search/repositories",
+                ],
+            )
+            .await?;
+        let results: SearchResults =
+            serde_json::from_str(&output).map_err(|e| CoreError::Parse {
+                provider: "appimage",
+                message: format!("GitHub araması: {e}"),
+            })?;
+        choose_repo(name, &results.items).ok_or_else(|| CoreError::Parse {
+            provider: "appimage",
+            message: format!(
+                "{name}: uygun GitHub deposu bulunamadı; manuel eşleme kullanılabilir"
+            ),
+        })
+    }
+
+    async fn release(repo: &str) -> Result<Release, CoreError> {
+        if !discovery::valid_repo(repo) {
+            return Err(CoreError::InvalidConfig(format!(
+                "geçersiz GitHub deposu: {repo}"
+            )));
+        }
+        let url = format!("https://api.github.com/repos/{repo}/releases/latest");
+        let body = CommandRunner::new(Duration::from_secs(60))
+            .run_ok(
+                "curl",
+                &[
+                    "--fail",
+                    "--silent",
+                    "--show-error",
+                    "--location",
+                    "--header",
+                    "Accept: application/vnd.github+json",
+                    "--user-agent",
+                    "arch-helper",
+                    "--max-time",
+                    "60",
+                    &url,
+                ],
+            )
+            .await?;
+        serde_json::from_str(&body).map_err(|error| CoreError::Parse {
+            provider: "appimage",
+            message: format!("{repo}: {error}"),
+        })
     }
 }
+
+#[derive(Deserialize)]
+struct SearchResults {
+    items: Vec<SearchRepo>,
+}
+
+#[derive(Deserialize)]
+struct SearchRepo {
+    name: String,
+    full_name: String,
+    stargazers_count: u64,
+    fork: bool,
+    archived: bool,
+}
+
+fn normalized(name: &str) -> String {
+    name.chars()
+        .filter(|c| c.is_alphanumeric())
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+/// Yıldızlar resmîlik kanıtı değildir. Yalnızca adla eşleşen, çatallanmadığı
+/// bildirilen depolar arasında seçim yapılır. Eşitlikte ad sırası belirleyicidir.
+fn choose_repo(name: &str, repos: &[SearchRepo]) -> Option<String> {
+    let name = normalized(name);
+    if name.is_empty() {
+        return None;
+    }
+    repos
+        .iter()
+        .filter(|repo| {
+            let candidate = normalized(&repo.name);
+            !repo.fork
+                && !repo.archived
+                && discovery::valid_repo(&repo.full_name)
+                && (candidate == name
+                    || candidate == format!("{name}releases")
+                    || candidate == format!("{name}appimage"))
+        })
+        .max_by(|a, b| {
+            a.stargazers_count
+                .cmp(&b.stargazers_count)
+                .then_with(|| b.full_name.cmp(&a.full_name))
+        })
+        .map(|repo| repo.full_name.clone())
+}
+
+fn app_name(filename: &str, version: Option<&VersionedName>, desktop: Option<&str>) -> String {
+    if let Some(name) = desktop.filter(|name| !name.trim().is_empty()) {
+        return name.trim().to_owned();
+    }
+    match version {
+        Some(version) => version
+            .prefix
+            .trim_end_matches(['-', '_', ' ', '.'])
+            .to_owned(),
+        None => filename
+            .rsplit_once('.')
+            .map_or(filename, |(stem, _)| stem)
+            .to_owned(),
+    }
+}
+
+fn metadata_version(filename: &str, version: &str) -> Option<VersionedName> {
+    let stem = filename.rsplit_once('.')?.0;
+    let version = version.trim().trim_start_matches(['v', 'V']);
+    if !version
+        .split('.')
+        .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return None;
+    }
+    VersionedName::parse(&format!("{stem}-{version}.AppImage"))
+}
+
+fn io_error(path: &Path, source: std::io::Error) -> CoreError {
+    CoreError::Io {
+        path: path.to_path_buf(),
+        source,
+    }
+}
+
+fn select_asset<'a>(
+    local: &VersionedName,
+    release: &'a Release,
+    metadata_filename: Option<&str>,
+) -> Result<Option<(String, &'a str, &'a str)>, CoreError> {
+    let mut matches = release.assets.iter().filter_map(|asset| {
+        let version = VersionedName::parse(&asset.name)?;
+        local
+            .same_variant(&version, metadata_filename.is_some())
+            .then_some((version, asset))
+    });
+    let Some((version, asset)) = matches.next() else {
+        // Bazı yayınlar sürümsüz dosya adı ve sayısal Git etiketi kullanır.
+        if let Some(filename) = metadata_filename {
+            let mut same_name = release
+                .assets
+                .iter()
+                .filter(|asset| asset.name.eq_ignore_ascii_case(filename));
+            if let (Some(asset), Some(tag)) = (same_name.next(), release.tag_name.as_deref()) {
+                if same_name.next().is_none()
+                    && asset
+                        .browser_download_url
+                        .starts_with("https://github.com/")
+                {
+                    if let Some(version) = metadata_version("App.AppImage", tag) {
+                        return Ok(version.newer_than(local).then_some((
+                            version.text,
+                            asset.browser_download_url.as_str(),
+                            asset.name.as_str(),
+                        )));
+                    }
+                }
+            }
+        }
+        return Err(CoreError::Parse {
+            provider: "appimage",
+            message: format!("{} sürümüne uygun AppImage dosyası bulunamadı", local.text),
+        });
+    };
+    if matches.next().is_some()
+        || !asset
+            .browser_download_url
+            .starts_with("https://github.com/")
+        || Path::new(&asset.name)
+            .file_name()
+            .and_then(|name| name.to_str())
+            != Some(asset.name.as_str())
+    {
+        return Err(CoreError::Parse {
+            provider: "appimage",
+            message: "AppImage indirme dosyası belirsiz veya adresi boş".into(),
+        });
+    }
+    Ok(version.newer_than(local).then_some({
+        (
+            version.text,
+            asset.browser_download_url.as_str(),
+            asset.name.as_str(),
+        )
+    }))
+}
+
+// Argümanlar kabuk koduna eklenmez. Geçici dosya hedefle aynı dizinde oluşturulur.
+const INSTALL: &str = r#"
+set -eu
+tmp=
+trap '[ -z "$tmp" ] || rm -f -- "$tmp"' EXIT
+trap 'exit 1' HUP INT TERM
+while [ "$#" -gt 0 ]; do
+    target=$1
+    url=$2
+    name=$3
+    shift 3
+    dest=${target%/*}/$name
+    [ -f "$target" ] && [ ! -L "$target" ] || exit 1
+    if [ "$dest" != "$target" ]; then
+        [ ! -e "$dest" ] && [ ! -L "$dest" ] || exit 1
+    fi
+    tmp=$(mktemp -- "${target}.XXXXXX")
+    curl --fail --silent --show-error --location --output "$tmp" -- "$url"
+    [ -s "$tmp" ] || exit 1
+    chmod --reference="$target" -- "$tmp"
+    if [ "$dest" = "$target" ]; then
+        mv -fT -- "$tmp" "$target"
+    else
+        ln -- "$tmp" "$dest"
+        rm -f -- "$tmp"
+        rm -- "$target"
+    fi
+    tmp=
+done
+"#;
 
 #[async_trait]
 impl PackageProvider for AppImageProvider {
@@ -20,15 +422,368 @@ impl PackageProvider for AppImageProvider {
     }
 
     fn is_available(&self) -> bool {
-        self.config.directory.is_dir()
+        self.config.directory.is_dir() && in_path("curl")
     }
 
     async fn check_updates(&self) -> Result<Vec<UpdateItem>, CoreError> {
-        Err(CoreError::NotImplemented(self.name()))
+        self.downloads
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clear();
+        let directory = tokio::fs::canonicalize(&self.config.directory)
+            .await
+            .map_err(|error| io_error(&self.config.directory, error))?;
+        let mut entries = tokio::fs::read_dir(&directory)
+            .await
+            .map_err(|error| io_error(&directory, error))?;
+        let mut files: Vec<(PathBuf, String)> = Vec::new();
+        while let Some(entry) = entries
+            .next_entry()
+            .await
+            .map_err(|error| io_error(&directory, error))?
+        {
+            let path = entry.path();
+            let kind = entry
+                .file_type()
+                .await
+                .map_err(|error| io_error(&path, error))?;
+            if !kind.is_file() {
+                continue;
+            }
+            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            if !name
+                .rsplit_once('.')
+                .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("appimage"))
+            {
+                continue;
+            }
+            files.push((path, name));
+        }
+        files.sort_by(|a, b| a.0.cmp(&b.0));
+
+        let mut releases = HashMap::new();
+        let mut downloads = HashMap::new();
+        let mut items = Vec::new();
+        let mut cache: Option<(PathBuf, BTreeMap<String, String>)> = None;
+        let mut cache_changed = false;
+        for (path, name) in files {
+            let configured = self.repo_for(&name).map(str::to_owned);
+            let filename_version = VersionedName::parse(&name);
+            let needs_metadata = filename_version.is_none();
+            let inspect_path = path.clone();
+            let need_repo = configured.is_none();
+            let embedded = tokio::task::spawn_blocking(move || {
+                discovery::inspect(&inspect_path, need_repo, needs_metadata)
+            })
+            .await
+            .map_err(|e| CoreError::TaskFailed {
+                provider: "appimage",
+                message: e.to_string(),
+            })??;
+            let desktop = if needs_metadata {
+                Self::desktop_metadata(&path, embedded.squash_offset).await?
+            } else {
+                discovery::Desktop::default()
+            };
+            let local = match filename_version {
+                Some(version) => version,
+                None => desktop.version.as_deref().and_then(|v| metadata_version(&name, v))
+                    .ok_or_else(|| CoreError::Parse {
+                        provider: "appimage",
+                        message: format!("{name}: sürüm dosya adında veya X-AppImage-Version alanında bulunamadı (unsquashfs gerekebilir)"),
+                    })?,
+            };
+            let repo = match configured.or(embedded.repo) {
+                Some(repo) => repo,
+                None => {
+                    let app = app_name(&name, Some(&local), desktop.name.as_deref());
+                    let key = normalized(&app);
+                    if cache.is_none() {
+                        let cache_path = discovery::cache_path()?;
+                        let entries = discovery::read_cache(&cache_path)?;
+                        cache = Some((cache_path, entries));
+                    }
+                    let entries = &mut cache
+                        .as_mut()
+                        .ok_or_else(|| CoreError::Parse {
+                            provider: "appimage",
+                            message: "keşif önbelleği açılamadı".into(),
+                        })?
+                        .1;
+                    match entries.get(&key).filter(|repo| discovery::valid_repo(repo)) {
+                        Some(repo) => repo.clone(),
+                        None => {
+                            let repo = Self::discover_repo(&app).await?;
+                            entries.insert(key, repo.clone());
+                            cache_changed = true;
+                            repo
+                        }
+                    }
+                }
+            };
+            let id = path
+                .to_str()
+                .ok_or_else(|| CoreError::Parse {
+                    provider: "appimage",
+                    message: "dosya yolu UTF-8 değil".into(),
+                })?
+                .to_owned();
+            if !releases.contains_key(&repo) {
+                let release = Self::release(&repo).await?;
+                releases.insert(repo.clone(), release);
+            }
+            let release = releases.get(&repo).ok_or_else(|| CoreError::Parse {
+                provider: "appimage",
+                message: format!("{repo}: sürüm yanıtı bulunamadı"),
+            })?;
+            if let Some((new_version, url, asset_name)) =
+                select_asset(&local, release, needs_metadata.then_some(name.as_str()))?
+            {
+                downloads.insert(
+                    id.clone(),
+                    (new_version.clone(), url.to_owned(), asset_name.to_owned()),
+                );
+                items.push(UpdateItem {
+                    name,
+                    id,
+                    source: PackageSource::AppImage,
+                    current_version: Some(local.text),
+                    new_version: Some(new_version),
+                });
+            }
+        }
+        if cache_changed {
+            if let Some((path, entries)) = cache {
+                discovery::write_cache(&path, &entries)?;
+            }
+        }
+        *self
+            .downloads
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = downloads;
+        Ok(items)
     }
 
-    /// AppImage için harici araç yok; indirme mantığı `core` içinde yazılacak.
-    fn build_update_command(&self, _items: &[UpdateItem]) -> CommandSpec {
-        CommandSpec::noop()
+    fn build_update_command(&self, items: &[UpdateItem]) -> CommandSpec {
+        let downloads = self
+            .downloads
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let mut args = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for item in items
+            .iter()
+            .filter(|item| item.source == PackageSource::AppImage)
+        {
+            let Some((version, url, name)) = downloads.get(&item.id) else {
+                return CommandSpec::noop();
+            };
+            if item.new_version.as_ref() != Some(version) {
+                return CommandSpec::noop();
+            }
+            if seen.insert(item.id.clone()) {
+                args.push(item.id.clone());
+                args.push(url.clone());
+                args.push(name.clone());
+            }
+        }
+        if args.is_empty() {
+            return CommandSpec::noop();
+        }
+        CommandSpec::new("sh", PrivilegeLevel::User)
+            .args(["-c", INSTALL, "arch-helper-appimage"])
+            .args(args)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static NEXT_DIR: AtomicUsize = AtomicUsize::new(0);
+
+    struct TestDir(PathBuf);
+
+    impl TestDir {
+        fn new() -> std::io::Result<Self> {
+            let path = std::env::temp_dir().join(format!(
+                "arch-helper-appimage-test-{}-{}",
+                std::process::id(),
+                NEXT_DIR.fetch_add(1, Ordering::Relaxed)
+            ));
+            std::fs::create_dir(&path)?;
+            Ok(Self(path))
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn release(name: &str) -> Release {
+        Release {
+            tag_name: None,
+            assets: vec![Asset {
+                name: name.to_owned(),
+                browser_download_url:
+                    "https://github.com/example/app/releases/download/v2/App.AppImage".into(),
+            }],
+        }
+    }
+
+    #[test]
+    fn chooses_popular_matching_unforked_repository() {
+        let candidate = |name: &str, full_name: &str, stars, fork| SearchRepo {
+            name: name.into(),
+            full_name: full_name.into(),
+            stargazers_count: stars,
+            fork,
+            archived: false,
+        };
+        let repos = vec![
+            candidate("obsidian", "other/obsidian", 10, false),
+            candidate(
+                "obsidian-releases",
+                "obsidianmd/obsidian-releases",
+                100,
+                false,
+            ),
+            candidate("obsidian", "fork/obsidian", 1000, true),
+            candidate("unrelated", "other/unrelated", 5000, false),
+        ];
+        assert_eq!(
+            choose_repo("Obsidian", &repos).as_deref(),
+            Some("obsidianmd/obsidian-releases")
+        );
+        assert!(choose_repo("different", &repos).is_none());
+    }
+
+    #[test]
+    fn uses_desktop_version_and_handles_unversioned_release_asset() -> Result<(), CoreError> {
+        let local = metadata_version("App.AppImage", "1.2.0").ok_or_else(|| CoreError::Parse {
+            provider: "test",
+            message: "sürüm".into(),
+        })?;
+        let mut remote = release("App.AppImage");
+        remote.tag_name = Some("v1.3.0".into());
+        let selected = select_asset(&local, &remote, Some("App.AppImage"))?;
+        assert!(matches!(selected, Some((ref version, _, _)) if version == "1.3.0"));
+        assert!(metadata_version("App.AppImage", "unknown").is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn configured_repository_has_priority() {
+        let mut config = AppImageConfig::default();
+        config.repos.insert("App".into(), "owner/app".into());
+        config.repos.insert("App Pro".into(), "owner/pro".into());
+        let provider = AppImageProvider::new(config);
+        assert_eq!(provider.repo_for("App Pro-1.2.AppImage"), Some("owner/pro"));
+        assert_eq!(provider.repo_for("App-1.2.AppImage"), Some("owner/app"));
+        assert_eq!(provider.repo_for("Application.AppImage"), None);
+    }
+
+    #[test]
+    fn compares_numeric_versions_and_preserves_variant() -> Result<(), CoreError> {
+        let local =
+            VersionedName::parse("App-v1.9.0-x86_64.AppImage").ok_or_else(|| CoreError::Parse {
+                provider: "test",
+                message: "sürüm".into(),
+            })?;
+        let release = release("App-v1.10.0-x86_64.AppImage");
+        let selected = select_asset(&local, &release, None)?;
+        assert!(matches!(selected, Some((ref version, _, _)) if version == "1.10.0"));
+        let other_arch = super::tests::release("App-v1.10.0-aarch64.AppImage");
+        assert!(select_asset(&local, &other_arch, None).is_err());
+        let older = super::tests::release("App-v1.8.0-x86_64.AppImage");
+        assert!(select_asset(&local, &older, None)?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_ambiguous_or_unversioned_assets() -> Result<(), CoreError> {
+        let local = VersionedName::parse("App-1.0.AppImage").ok_or_else(|| CoreError::Parse {
+            provider: "test",
+            message: "sürüm".into(),
+        })?;
+        let mut remote = release("App-2.0.AppImage");
+        remote.assets.push(Asset {
+            name: "App-3.0.AppImage".into(),
+            browser_download_url: "https://github.com/example/app".into(),
+        });
+        assert!(select_asset(&local, &remote, None).is_err());
+        assert!(VersionedName::parse("App.AppImage").is_none());
+        assert!(VersionedName::parse("App-1..2.AppImage").is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn command_requires_a_matching_checked_item() {
+        let provider = AppImageProvider::new(AppImageConfig::default());
+        let item = UpdateItem {
+            name: "App".into(),
+            id: "/tmp/App-1.0.AppImage".into(),
+            source: PackageSource::AppImage,
+            current_version: Some("1.0".into()),
+            new_version: Some("2.0".into()),
+        };
+        assert!(provider
+            .build_update_command(std::slice::from_ref(&item))
+            .is_noop());
+        provider
+            .downloads
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(
+                item.id.clone(),
+                (
+                    "2.0".into(),
+                    "https://github.com/example/app".into(),
+                    "App-2.0.AppImage".into(),
+                ),
+            );
+        let command = provider.build_update_command(std::slice::from_ref(&item));
+        assert_eq!(command.program, "sh");
+        assert_eq!(command.privilege, PrivilegeLevel::User);
+        assert_eq!(command.args.len(), 6);
+        let mut stale = item;
+        stale.new_version = Some("3.0".into());
+        assert!(provider.build_update_command(&[stale]).is_noop());
+    }
+
+    #[test]
+    fn install_preserves_old_file_on_failure_and_renames_on_success() -> std::io::Result<()> {
+        let dir = TestDir::new()?;
+        let old = dir.0.join("App 1.0.AppImage");
+        let new = dir.0.join("App 2.0.AppImage");
+        let curl = dir.0.join("curl");
+        std::fs::write(&old, b"old")?;
+        std::fs::set_permissions(&old, std::fs::Permissions::from_mode(0o755))?;
+        std::fs::write(&curl, b"#!/bin/sh\nexit 1\n")?;
+        std::fs::set_permissions(&curl, std::fs::Permissions::from_mode(0o755))?;
+        let run = || {
+            std::process::Command::new("sh")
+                .env("PATH", format!("{}:/usr/bin:/bin", dir.0.display()))
+                .args(["-c", INSTALL, "test"])
+                .arg(&old)
+                .arg("https://github.com/example/app")
+                .arg("App 2.0.AppImage")
+                .status()
+        };
+        assert!(!run()?.success());
+        assert_eq!(std::fs::read(&old)?, b"old");
+        assert!(!new.exists());
+        std::fs::write(&curl, b"#!/bin/sh\nwhile [ \"$#\" -gt 0 ]; do\n if [ \"$1\" = --output ]; then printf new > \"$2\"; exit 0; fi\n shift\ndone\nexit 1\n")?;
+        assert!(run()?.success());
+        assert!(!old.exists());
+        assert_eq!(std::fs::read(&new)?, b"new");
+        assert_eq!(std::fs::metadata(&new)?.permissions().mode() & 0o777, 0o755);
+        Ok(())
     }
 }
