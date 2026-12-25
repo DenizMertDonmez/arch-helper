@@ -1,0 +1,11 @@
+# ~/.config/arch-helper/config.toml
+check_timeout_secs = 60
+disabled = []            # ör. ["snap"]
+# aur_helper = "paru"    # "paru" | "yay"; boşsa önce paru denenir
+
+[appimage]
+directory = "~/Applications"
+
+[appimage.repos]
+# "AppImage adı" = "sahip/repo"
+"Obsidian" = "obsidianmd/obsidian-releases"
