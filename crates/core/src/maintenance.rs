@@ -150,7 +150,9 @@ impl MaintenanceManager {
                 } else {
                     (0, 0, false)
                 };
-                let summary = if available {
+                let summary = if available && count == 0 {
+                    format!("{} · 0 temizlenecek paket (önbellek temiz)", human_bytes(total))
+                } else if available {
                     format!(
                         "{} · {} aday · {} geri kazanılabilir",
                         human_bytes(total),
@@ -352,6 +354,12 @@ async fn candidate_sizes(output: &str, root: &Path) -> Result<(usize, u64), Core
     let mut count = 0;
     let mut bytes = 0_u64;
     for name in output.split('\0').map(str::trim).filter(|s| !s.is_empty()) {
+        if matches!(
+            name,
+            "==> no candidate packages found for pruning" | "no candidate packages found for pruning"
+        ) {
+            continue;
+        }
         let path = Path::new(name);
         if path.parent() != Some(root) || !name.contains(".pkg.tar") {
             return Err(CoreError::Parse {
@@ -501,6 +509,20 @@ mod tests {
         assert!(items.first().is_some_and(|item| item.actions.len() == 2));
         assert!(items.get(1).is_some_and(|item| item.actions.len() == 1));
         assert!(failed_units("unexpected output").is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn paccache_no_candidates_is_clean() -> Result<(), CoreError> {
+        let root = Path::new(CACHE_DIR);
+        for output in [
+            "==> no candidate packages found for pruning\n",
+            "no candidate packages found for pruning\n",
+            "",
+        ] {
+            assert_eq!(candidate_sizes(output, root).await?, (0, 0));
+        }
+        assert!(candidate_sizes("unexpected output", root).await.is_err());
         Ok(())
     }
 
