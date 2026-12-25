@@ -99,3 +99,16 @@ arayüz yeniden tarama yapar.
 AppImage sağlayıcısı son beş GitHub yayını arasından AppImage dosyası
 içeren en yeni kararlı yayını seçer. Uygun yayın yoksa güncelleme
 listelemez.
+
+### Sistem bakımı
+
+TUI'de `2`, sağ/sol ok veya `Shift+Tab` ile Sistem Bakımı sekmesine geçin.
+`1` ile güncellemelere dönün. Bakım taraması yetim paketleri, paket
+önbelleğini, başarısız birimleri ve `/etc` altındaki `.pacnew`/`.pacsave`
+dosyalarını inceler. Okunamayan alt dizinler durum özetinde sayılır.
+
+Oklar veya `j/k` ile öğe seçin. Birden fazla eylemi olan öğelerde `a` ile
+eylemi değiştirin. `Enter` veya `u` komut önizlemesini açar. `y` veya
+`Enter` onaylar. `r` bakım taramasını yeniler, `e` hataları gösterir.
+Eylemler normal terminalde çalışır ve ardından taramalar yenilenir.
+Önbellek hesabı için `paccache`, farkları açmak için `pacdiff` gerekir.

@@ -18,7 +18,7 @@ use std::os::unix::fs::PermissionsExt;
 use crate::{CoreError, PackageSource, UpdateItem};
 
 /// Program `PATH` içinde çalıştırılabilir bir dosya olarak var mı?
-fn in_path(program: &str) -> bool {
+pub(crate) fn in_path(program: &str) -> bool {
     env::var_os("PATH").is_some_and(|paths| {
         env::split_paths(&paths).any(|dir| {
             dir.join(program)

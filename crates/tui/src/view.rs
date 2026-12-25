@@ -7,12 +7,48 @@ use ratatui::Frame;
 
 use crate::state::{command_text, index, label, tag, App, ScanStatus, SOURCES};
 
-fn panel(title: &str) -> Block<'_> {
+pub(crate) fn panel(title: &str) -> Block<'_> {
     Block::default().title(title).borders(Borders::ALL)
 }
 
-pub fn draw(frame: &mut Frame<'_>, app: &App, manager: &UpdateManager, list: &mut ListState) {
-    let area = frame.area();
+pub fn draw(
+    frame: &mut Frame<'_>,
+    tab: crate::maintenance::Tab,
+    app: &App,
+    manager: &UpdateManager,
+    maintenance: &crate::maintenance::Maintenance,
+    list: &mut ListState,
+) {
+    let sections =
+        Layout::vertical([Constraint::Length(3), Constraint::Min(1)]).split(frame.area());
+    let selected = match tab {
+        crate::maintenance::Tab::Updates => 0,
+        crate::maintenance::Tab::Maintenance => 1,
+    };
+    let tabs = ratatui::widgets::Tabs::new(["[1] Güncellemeler", "[2] Sistem Bakımı"])
+        .select(selected)
+        .highlight_style(
+            Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
+        )
+        .block(panel("Sekmeler · ←/→ veya Shift+Tab"));
+    frame.render_widget(tabs, sections[0]);
+    match tab {
+        crate::maintenance::Tab::Updates => draw_updates(frame, sections[1], app, manager, list),
+        crate::maintenance::Tab::Maintenance => {
+            crate::maintenance_view::draw(frame, sections[1], maintenance, list)
+        }
+    }
+}
+
+fn draw_updates(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    app: &App,
+    manager: &UpdateManager,
+    list: &mut ListState,
+) {
     let sections = Layout::vertical([
         Constraint::Length(4),
         Constraint::Min(5),
@@ -184,7 +220,7 @@ pub fn draw(frame: &mut Frame<'_>, app: &App, manager: &UpdateManager, list: &mu
     }
 }
 
-fn centered(area: Rect, width: u16, height: u16) -> Rect {
+pub(crate) fn centered(area: Rect, width: u16, height: u16) -> Rect {
     let vertical = Layout::vertical([
         Constraint::Percentage((100 - height) / 2),
         Constraint::Percentage(height),

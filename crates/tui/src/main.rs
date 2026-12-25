@@ -1,3 +1,5 @@
+mod maintenance;
+mod maintenance_view;
 mod state;
 mod terminal;
 mod view;
@@ -7,12 +9,15 @@ use std::io::{self, IsTerminal};
 use std::sync::Arc;
 use std::time::Duration;
 
-use arch_helper_core::{Config, ProviderReport, UpdateManager};
+use arch_helper_core::{
+    CommandSpec, Config, MaintenanceManager, MaintenanceReport, ProviderReport, UpdateManager,
+};
 use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use ratatui::widgets::ListState;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
+use maintenance::{Maintenance, Tab};
 use state::App;
 use terminal::{execute_commands, Session};
 
@@ -66,6 +71,70 @@ impl Drop for Scan {
     }
 }
 
+struct MaintenanceScan {
+    reports: mpsc::UnboundedReceiver<MaintenanceReport>,
+    task: JoinHandle<()>,
+    finished: bool,
+}
+
+impl MaintenanceScan {
+    fn start(config: &Config) -> Self {
+        let manager = MaintenanceManager::new(Duration::from_secs(config.check_timeout_secs));
+        let (sender, reports) = mpsc::unbounded_channel();
+        let task = tokio::spawn(async move {
+            manager
+                .check_all_with(|report| {
+                    let _ = sender.send(report);
+                })
+                .await;
+        });
+        Self {
+            reports,
+            task,
+            finished: false,
+        }
+    }
+
+    fn update(&mut self, app: &mut Maintenance) -> bool {
+        let mut changed = false;
+        while let Ok(report) = self.reports.try_recv() {
+            app.report(report);
+            changed = true;
+        }
+        if !self.finished && self.task.is_finished() {
+            while let Ok(report) = self.reports.try_recv() {
+                app.report(report);
+                changed = true;
+            }
+            self.finished = true;
+            changed |= app.scan_aborted();
+        }
+        changed
+    }
+}
+
+impl Drop for MaintenanceScan {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+fn run_interactive<'a>(
+    session: &mut Session,
+    commands: impl IntoIterator<Item = &'a CommandSpec>,
+) -> io::Result<()> {
+    session.leave()?;
+    if let Err(error) = execute_commands(commands) {
+        eprintln!("İşlem durduruldu: {error}");
+    }
+    println!("Devam etmek için Enter'a basın");
+    let mut line = String::new();
+    let read_result = io::stdin().read_line(&mut line);
+    session.resume()?;
+    read_result?;
+    Ok(())
+}
+
 fn restart(config: &Config) -> (Arc<UpdateManager>, App, Scan) {
     let manager = Arc::new(UpdateManager::new(config));
     let app = App::new(&manager);
@@ -82,11 +151,17 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let (mut manager, mut app, mut scan) = restart(&config);
     let mut session = Session::enter()?;
     let mut list = ListState::default();
+    let mut maintenance = Maintenance::default();
+    let mut maintenance_scan: Option<MaintenanceScan> = None;
+    let mut tab = Tab::Updates;
     let tick = Duration::from_millis(50);
     let mut dirty = true;
 
     loop {
         dirty |= scan.update(&mut app);
+        if let Some(scan) = maintenance_scan.as_mut() {
+            dirty |= scan.update(&mut maintenance);
+        }
         while event::poll(Duration::ZERO)? {
             dirty = true;
             let Event::Key(key) = event::read()? else {
@@ -97,6 +172,86 @@ async fn main() -> Result<(), Box<dyn Error>> {
             }
             if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
                 return Ok(());
+            }
+            if tab == Tab::Maintenance {
+                maintenance.message = None;
+                if maintenance.errors_open {
+                    if matches!(
+                        key.code,
+                        KeyCode::Esc | KeyCode::Char('e' | 'q') | KeyCode::Enter
+                    ) {
+                        maintenance.errors_open = false;
+                    }
+                    continue;
+                }
+                if maintenance.popup.is_some() {
+                    match key.code {
+                        KeyCode::Up | KeyCode::Char('k') => {
+                            maintenance.popup_scroll = maintenance.popup_scroll.saturating_sub(1)
+                        }
+                        KeyCode::Down | KeyCode::Char('j') => {
+                            maintenance.popup_scroll = maintenance.popup_scroll.saturating_add(1)
+                        }
+                        KeyCode::Esc | KeyCode::Char('n' | 'q') => maintenance.popup = None,
+                        KeyCode::Enter | KeyCode::Char('y') => {
+                            if let Some(action) = maintenance.popup.take() {
+                                run_interactive(&mut session, [&action.command])?;
+                                drop(scan);
+                                (manager, app, scan) = restart(&config);
+                                maintenance_scan = Some(MaintenanceScan::start(&config));
+                                maintenance = Maintenance::default();
+                                list = ListState::default();
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                    continue;
+                }
+            }
+            let next_tab = match key.code {
+                KeyCode::Char('1') => Some(Tab::Updates),
+                KeyCode::Char('2') => Some(Tab::Maintenance),
+                KeyCode::Left | KeyCode::Right | KeyCode::BackTab => Some(tab.toggle()),
+                KeyCode::Tab if key.modifiers.contains(KeyModifiers::SHIFT) => Some(tab.toggle()),
+                _ => None,
+            };
+            // Onay ve hata pencereleri kapalıyken sekme değiştirilebilir.
+            if let Some(next) = next_tab.filter(|_| app.popup.is_none() && !app.errors_open) {
+                if next != tab {
+                    tab = next;
+                    list = ListState::default();
+                    if tab == Tab::Maintenance && maintenance_scan.is_none() {
+                        maintenance = Maintenance::default();
+                        maintenance_scan = Some(MaintenanceScan::start(&config));
+                    }
+                }
+                continue;
+            }
+            if tab == Tab::Maintenance {
+                match key.code {
+                    KeyCode::Char('q') | KeyCode::Esc => return Ok(()),
+                    KeyCode::Up | KeyCode::Char('k') => maintenance.move_cursor(false),
+                    KeyCode::Down | KeyCode::Char('j') => maintenance.move_cursor(true),
+                    KeyCode::Char('a') => maintenance.next_action(),
+                    KeyCode::Char('e') => maintenance.errors_open = true,
+                    KeyCode::Char('r') => {
+                        maintenance = Maintenance::default();
+                        maintenance_scan = Some(MaintenanceScan::start(&config));
+                        list = ListState::default();
+                    }
+                    KeyCode::Enter | KeyCode::Char('u') => {
+                        if let Some(action) = maintenance.action() {
+                            maintenance.popup = Some(action.clone());
+                            maintenance.popup_scroll = 0;
+                        } else {
+                            maintenance.message =
+                                Some("Bu öğe için kullanılabilir eylem yok.".into());
+                        }
+                    }
+                    _ => {}
+                }
+                continue;
             }
             app.message = None;
             if app.errors_open {
@@ -122,18 +277,16 @@ async fn main() -> Result<(), Box<dyn Error>> {
                     }
                     KeyCode::Enter | KeyCode::Char('y') => {
                         if let Some(plan) = app.popup.take() {
-                            session.leave()?;
-                            let result = execute_commands(plan.iter().map(|command| &command.spec));
-                            if let Err(error) = result {
-                                eprintln!("Güncelleme durduruldu: {error}");
-                            }
-                            println!("Devam etmek için Enter'a basın");
-                            let mut line = String::new();
-                            let read_result = io::stdin().read_line(&mut line);
-                            session.resume()?;
-                            read_result?;
+                            run_interactive(
+                                &mut session,
+                                plan.iter().map(|command| &command.spec),
+                            )?;
                             drop(scan);
                             (manager, app, scan) = restart(&config);
+                            if maintenance_scan.is_some() {
+                                maintenance = Maintenance::default();
+                                maintenance_scan = None;
+                            }
                             list = ListState::default();
                             break;
                         }
@@ -168,7 +321,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         if dirty {
             session
                 .terminal
-                .draw(|frame| view::draw(frame, &app, &manager, &mut list))?;
+                .draw(|frame| view::draw(frame, tab, &app, &manager, &maintenance, &mut list))?;
             dirty = false;
         }
         tokio::time::sleep(tick).await;
