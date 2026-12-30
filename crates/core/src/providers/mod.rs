@@ -88,3 +88,105 @@ fn parse_arrow_line(line: &str, source: PackageSource) -> Line {
         _ => Line::Unknown,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn update_item(source: PackageSource, id: &str) -> UpdateItem {
+        UpdateItem {
+            name: id.to_owned(),
+            id: id.to_owned(),
+            source,
+            current_version: None,
+            new_version: None,
+        }
+    }
+
+    fn parse_arrow(source: PackageSource, output: &str) -> Result<Vec<UpdateItem>, CoreError> {
+        parse_lines("test", output, |line| parse_arrow_line(line, source))
+    }
+
+    #[test]
+    fn parses_arrow_line_into_update_item_with_source() -> Result<(), CoreError> {
+        let items = parse_arrow(
+            PackageSource::Aur,
+            "visual-studio-code-bin 1.94.2-1 -> 1.95.0-1\n",
+        )?;
+        assert_eq!(
+            items,
+            vec![UpdateItem {
+                name: "visual-studio-code-bin".to_owned(),
+                id: "visual-studio-code-bin".to_owned(),
+                source: PackageSource::Aur,
+                current_version: Some("1.94.2-1".to_owned()),
+                new_version: Some("1.95.0-1".to_owned()),
+            }]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn ignored_arrow_line_is_skipped() -> Result<(), CoreError> {
+        let items = parse_arrow(
+            PackageSource::Pacman,
+            "\n  nvidia 560.35-1 -> 565.57-1 [ignored]\n\n",
+        )?;
+        assert!(items.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn unknown_line_is_ignored_when_a_valid_item_exists() -> Result<(), CoreError> {
+        let items = parse_arrow(
+            PackageSource::Pacman,
+            "linux 6.11.1-1 -> 6.11.2-1\nbeklenmeyen biçim\n",
+        )?;
+        assert_eq!(items.len(), 1);
+        assert_eq!(items.first().map(|item| item.id.as_str()), Some("linux"));
+        Ok(())
+    }
+
+    #[test]
+    fn unknown_lines_without_items_are_rejected() {
+        let result = parse_arrow(PackageSource::Aur, "beklenmeyen satır\nbaşka bir satır\n");
+        assert!(matches!(
+            result,
+            Err(CoreError::Parse { provider, message })
+                if provider == "test" && message.as_str() == "tanınmayan satır: beklenmeyen satır"
+        ));
+    }
+
+    #[test]
+    fn malformed_arrow_lines_are_unknown() {
+        for line in [
+            "linux 6.11.1-1 6.11.2-1",
+            "linux 6.11.1-1 => 6.11.2-1",
+            "linux 6.11.1-1 -> 6.11.2-1 extra",
+            "linux 6.11.1-1 -> 6.11.2-1 [ignored] extra",
+        ] {
+            assert!(
+                matches!(parse_arrow_line(line, PackageSource::Pacman), Line::Unknown),
+                "biçimsiz satır reddedilmeliydi: {line}"
+            );
+        }
+    }
+
+    #[test]
+    fn ids_for_filters_source_and_option_like_ids() {
+        let items = vec![
+            update_item(PackageSource::Pacman, "linux"),
+            update_item(PackageSource::Pacman, "--option"),
+            update_item(PackageSource::Aur, "paru-pkg"),
+            update_item(PackageSource::Flatpak, "org.example.App//stable"),
+        ];
+        assert_eq!(
+            ids_for(&items, PackageSource::Pacman),
+            vec!["linux".to_owned()]
+        );
+        assert_eq!(
+            ids_for(&items, PackageSource::Flatpak),
+            vec!["org.example.App//stable".to_owned()]
+        );
+    }
+}
