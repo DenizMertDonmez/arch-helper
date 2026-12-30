@@ -1,61 +1,327 @@
+# arch-helper
 
-arch-helper
+> Arch Linux ve türevi dağıtımlar için Pacman, AUR, Flatpak, Snap ve yerel AppImage paketlerini tek merkezden denetleyen, güvenli güncelleme ve sistem bakımı sunan modüler Rust yardımcısı.
 
-Arch Linux ve türevi dağıtımlar için geliştirilen bu modüler sistem yardımcısı, farklı paket kaynaklarını tek bir merkezden güvenli biçimde yönetmeyi sağlar.
+**Sürüm:** 0.1.0 · **Rust:** 1.86+ (edition 2021) · **Lisans:** GPL-3.0
 
-Öne Çıkan Özellikler
+---
 
-• Çoklu Kaynak Denetimi: Resmi depolar, AUR yardımcıları, Flatpak, Snap ve yerel AppImage dosyaları eşzamanlı olarak taranır.
-• Yalıtılmış Çekirdek: İş mantığı arayüzden tamamen ayrı olarak çekirdek kütüphane içinde tutulur; kısmi sistem yükseltmeleri engellenir.
-• Bellek ve Tip Güvenliği: Proje genelinde güvensiz kod blokları ile paniğe yol açabilecek zorunlu değer açma çağrıları derleyici seviyesinde yasaklanmıştır.
-• Esnek Arayüz: Terminal arayüzünün yanı sıra gelecekteki masaüstü arayüzleri için ortak altyapı sunar.
+## Öne Çıkan Özellikler
 
-Sistem Gereksinimleri
+- **Çoklu kaynak denetimi:** Resmi depolar, AUR yardımcıları, Flatpak, Snap ve yerel AppImage dosyaları paralel ve asenkron olarak taranır.
+- **Yalıtılmış çekirdek:** İş mantığı arayüzden tamamen ayrı `arch-helper-core` kütüphanesinde tutulur. Kısmi sistem yükseltmeleri engellenir ve yetki gerektiren işlemler açık kullanıcı onayına sunulur.
+- **Güvenli Rust kuralları:** `unsafe` kod blokları derleyici seviyesinde, `unwrap`/`expect` kullanımı Clippy seviyesinde yasaklanmıştır.
+- **Modüler arayüz:** Terminal kullanıcı arayüzü (Ratatui) güncelleme ve sistem bakımı sekmeleri sunar; masaüstü GUI için ortak çekirdek altyapı hazırdır.
+- **AppImage otomatik keşfi:** Dosyalar çalıştırılmadan ELF/SquashFS bilgileri okunur, GitHub depoları ve kararlı sürümler denetlenir.
+- **Sistem bakımı:** Yetim paketler, paket önbelleği, başarısız systemd birimleri ve `.pacnew`/`.pacsave` dosyaları tek ekrandan incelenir.
 
-• Zorunlu Araçlar: Rust 1.86 veya üzeri, pacman-contrib, curl ve squashfs-tools.
-• İsteğe Bağlı Araçlar: AUR desteği için paru veya yay, ek paket formatları için flatpak ve snapd.
+---
 
-Kurulum ve Yapılandırma
+## Desteklenen Kaynaklar
 
-1. Depoyu yerel makinenize klonlayın ve proje dizinine geçin.
-2. Örnek yapılandırma dosyasını ~/.config/arch-helper/config.toml konumuna kopyalayarak ayarlarınızı özelleştirin.
-3. Testleri çalıştırmak için cargo test, terminal ekranını başlatmak için cargo run -p arch-helper-tui komutunu kullanın.
+| Kaynak | Denetim | Güncelleme komutu | Yetki |
+| :--- | :--- | :--- | :--- |
+| **Pacman** | `checkupdates --nocolor` (`pacman-contrib`; çıkış 2 = güncel, `[ignored]` satırları atlanır) | `pacman -Syu` (tam sistem yükseltmesi) | Root (`sudo`) |
+| **AUR** | `<yardımcı> -Qua --color never` (`paru` / `yay`; sessiz çıkış 1 = güncel) | `<yardımcı> -S --needed <paket...>` | ToolManaged (root değil) |
+| **Flatpak** | `flatpak remote-ls --updates ...` + `flatpak list ...` (kimlik `uygulama//dal`) | `flatpak update <id...>` | ToolManaged |
+| **Snap** | `snap refresh --list` + `snap list` | `snap refresh <id...>` | Root (`sudo`) |
+| **AppImage** | Dizin taraması + ELF `.upd_info` + GitHub Releases | Kullanıcı düzeyinde kurulum betiği | User |
 
-Kullanım Özeti
+Ortak davranışlar:
 
-• Güncelleme Ekranı: Yön tuşları veya j/k ile gezinin, Space ile paket seçin, Tab ile kaynak filtreleyin ve Enter ile onay ekranını açın.
-• Bakım Ekranı: 2 tuşuyla bakım sekmesine geçerek yetim paketleri, önbellek boyutunu, hatalı servisleri ve yapılandırma farklarını yönetin.
-• AppImage Keşfi: Dizin içindeki dosyalar önce kullanıcı eşlemelerine, ardından gömülü ELF bilgilerine ve son olarak GitHub yayınlarına göre taranır.
+- Sağlayıcılar `JoinSet` ile paralel çalışır; her birinin ayrı zaman aşımı vardır ve bir sağlayıcının hatası diğerlerini durdurmaz.
+- `disabled` yapılandırmasıyla istenmeyen kaynaklar kapatılabilir; kullanılamayan sağlayıcılar "Atlandı" olarak raporlanır.
+- Tanınmayan çıktı biçimi, geçerli güncelleme yoksa "sistem güncel" sanılmaz; ayrıştırma hatası döndürülür.
+- Seçim boşsa güncelleme komutu üretilmez (`noop`).
 
-Genişletilmiş Yol Haritası
+---
 
+## Kurulum ve Gereksinimler
 
-Tamamlanan Aşamalar
+| Araç | Durum | Kullanım |
+| :--- | :--- | :--- |
+| **Rust 1.86+** | Zorunlu | Derleme ve çalıştırma |
+| **pacman-contrib** | Zorunlu | Pacman denetimi için `checkupdates`; bakım için `paccache` ve `pacdiff` |
+| **curl** | AppImage için zorunlu | GitHub API sorguları ve indirme |
+| **squashfs-tools** | AppImage metadata için gerekli | Sürümsüz adlarda `unsquashfs -cat` ile `.desktop` okuma |
+| **paru** veya **yay** | İsteğe bağlı | AUR desteği |
+| **flatpak** | İsteğe bağlı | Flatpak desteği |
+| **snapd** (`snap`) | İsteğe bağlı | Snap desteği |
 
-• Çekirdek mimari ve çalışma alanı kurulumu
-• Resmi depo, AUR, Flatpak ve Snap sağlayıcıları
-• AppImage sürüm ve depo keşif mekanizması
-• Etkileşimli terminal arayüzü ve sistem bakım araçları
+### Hızlı Başlangıç
 
-Faz 1: Güvenlik ve Doğrulama
+```bash
+git clone https://github.com/DenizMertDonmez/arch-helper.git
+cd arch-helper
 
-• Güncelleme öncesi kritik Arch Linux haberleri RSS kontrolü
-• AppImage indirmeleri için imza doğrulama ve eski sürüm yedekleme
-• AUR güncellemelerinde değişen betik dosyaları için fark görüntüleme
+mkdir -p ~/.config/arch-helper
+cp config.example.toml ~/.config/arch-helper/config.toml
 
-Faz 2: İleri Düzey Sistem Bakımı
+# Birim testleri
+cargo test --workspace
 
-• Yerel önbellekten eski paket sürümüne geri dönme aracı
-• Depo aynaları için hız ve güncellik testi
-• Çekirdek güncellemesi sonrası yeniden başlatma ve DKMS modül denetimi
-• Kurulu paketler için eksik isteğe bağlı bağımlılık taraması
+# Terminal arayüzünü başlat
+cargo run -p arch-helper-tui
+```
 
-Faz 3: Otomasyon ve Masaüstü Desteği
+---
 
-• Arka plan bildirimleri ve JSON çıktısı sunan arayüzsüz CLI modu
-• Güncelleme öncesi otomatik sistem anlık görüntüsü (snapshot) kancası
-• Wayland uyumlu hafif masaüstü grafik arayüzü
+## Yapılandırma
 
-Lisans
+Ayarlar `$XDG_CONFIG_HOME/arch-helper/config.toml` dosyasından, değişken tanımlı değilse `~/.config/arch-helper/config.toml` yolundan okunur. Dosya yoksa varsayılanlar kullanılır; bozuk TOML veya bilinmeyen alan hata verir.
 
-Bu proje GPL-3.0 lisansı ile lisanslanmıştır.
+```toml
+# ~/.config/arch-helper/config.toml
+check_timeout_secs = 60
+disabled = []            # örn. ["snap"]
+# aur_helper = "paru"    # "paru" | "yay"; boşsa önce paru, sonra yay denenir
+
+[appimage]
+directory = "~/Applications"
+
+[appimage.repos]
+# "AppImage adı" = "sahip/repo"
+"Obsidian" = "obsidianmd/obsidian-releases"
+```
+
+| Ayar | Varsayılan | Açıklama |
+| :--- | :--- | :--- |
+| `check_timeout_secs` | `60` | Sağlayıcı ve bakım taramalarının zaman aşımı; `0` geçersizdir |
+| `disabled` | `[]` | Taranmayacak kaynaklar (`pacman`, `aur`, `flatpak`, `snap`, `appimage`) |
+| `aur_helper` | boş | Tercih edilen AUR yardımcısı (`paru` veya `yay`) |
+| `appimage.directory` | `~/Applications` | Taranacak AppImage dizini; `~` genişletilir |
+| `appimage.repos` | `{}` | AppImage adı ile GitHub `sahip/repo` eşlemesi; biçim doğrulanır |
+
+---
+
+## Kullanım
+
+### Güncelleme Ekranı
+
+`cargo run -p arch-helper-tui` etkileşimli bir terminalde başlatılır. Sağlayıcı sonuçları tarama sürerken listeye eklenir.
+
+| Tuş | İşlev |
+| :--- | :--- |
+| `↑` / `↓` veya `j` / `k` | Listede gezin |
+| `Space` | Paket seçimini değiştir |
+| `a` | Tüm paketlerin seçimini değiştir |
+| `Tab` | Kaynak filtresini döndür |
+| `r` | Yeniden tara |
+| `e` | Tarama hatalarını göster |
+| `Enter` veya `u` | Güncelleme komutlarını önizle |
+| `y` / `Enter` | Önizlemeyi onayla ve çalıştır |
+| `n` / `Esc` | Önizlemeyi iptal et |
+| `q` / `Esc` | Çıkış (özellikle `Ctrl+C` da çıkar) |
+
+- Pacman paketleri birlikte seçilir çünkü Arch tam sistem yükseltmesi gerektirir; seçimi değiştirmek tüm Pacman paketlerini etkiler.
+- Komutlar kaynak sırasıyla çalıştırılır ve ilk başarısız komutta durur.
+- Çalıştırma sırasında arayüz askıya alınır; terminal çıktısı ve parola istemleri normal terminalde görünür. Enter'a bastıktan sonra arayüz yeniden taranır.
+- AppImage sağlayıcısı son beş GitHub yayını arasından `.AppImage` içeren en yeni kararlı yayını seçer; uygun yayın yoksa güncelleme listelemez.
+
+### Sistem Bakımı Ekranı
+
+`2`, sağ/sol ok veya `Shift+Tab` ile Sistem Bakımı sekmesine, `1` ile güncellemelere geçilir.
+
+| Tuş | İşlev |
+| :--- | :--- |
+| `↑` / `↓` veya `j` / `k` | Listede gezin |
+| `a` | Çok eylemli öğede eylemi değiştir |
+| `Enter` veya `u` | Eylem komutunu önizle |
+| `y` / `Enter` | Eylemi onayla ve çalıştır |
+| `n` / `Esc` | Eylemi iptal et |
+| `r` | Bakım taramasını yenile |
+| `e` | Bakım hatalarını göster |
+| `q` / `Esc` | Çıkış |
+
+Eylemler normal terminalde çalışır, ilk hatada durur ve ardından taramalar yenilenir.
+
+| Kategori | Denetim | Eylem | Yetki |
+| :--- | :--- | :--- | :--- |
+| **Yetim paketler** | `pacman -Qtdq` | Tekil veya tüm yetimler için `pacman -Rns` | Root |
+| **Paket önbelleği** | `/var/cache/pacman/pkg` boyutu; `paccache -dk2 -vv -z` kuru çalışması (2 sürüm korunur) | Aday varsa `paccache -rk2` | Root |
+| **Başarısız birimler** | `systemctl --failed --plain --no-legend --no-pager` | `journalctl -xeu <birim>`; yalnız `.service` için `systemctl restart <birim>` | User / Root |
+| **Yapılandırma farkları** | `/etc` altında sembolik bağları takip etmeden `.pacnew`/`.pacsave` taraması | `pacdiff` varsa `env DIFFPROG=diff pacdiff --find` | Root |
+
+Ek notlar:
+
+- Paket adları, systemd birim adları ve GitHub depoları komutlara girmeden önce doğrulanır; `-` ile başlayan değerler seçenek olarak yorumlanmamaları için elenir.
+- Önbellek hesabında `.sig` dosyalarının boyutu hesaba katılır, paket sayısına eklenmez. Okunamayan `/etc` alt dizinleri özet sayacında raporlanır.
+- `paccache` bulunamazsa önbellek boyutu yine raporlanır; `pacdiff` yoksa yapılandırma dosyaları yalnızca listelenir.
+
+### AppImage Otomatik Keşfi
+
+Sağlayıcı, yapılandırılan AppImage dizinindeki normal dosyaları tarar. Depo çözümleme sırası:
+
+1. `appimage.repos` manuel eşlemeleri (en uzun önek eşleşmesi)
+2. ELF `.upd_info` bölümündeki GitHub deposu (`gh-releases-zsync` veya GitHub `zsync` adresi)
+3. Keşif önbelleği: `$XDG_CACHE_HOME/arch-helper/discovered_repos.json` veya `~/.cache/arch-helper/discovered_repos.json`
+4. GitHub aramasında adla eşleşen, çatallanmadığı ve arşivlenmediği bildirilen depoların yıldız sayısına göre değerlendirilmesi
+
+Sürüm önce dosya adından okunur. Dosya adı sürümsüzse SquashFS içindeki `X-AppImage-Version` alanı için `unsquashfs` kullanılır. AppImage dosyası çalıştırılmaz; GitHub sorguları ve indirme için `curl` gerekir.
+
+Yıldız sayısı bir deponun resmî olduğunu kanıtlamaz. Otomatik bulunan eşlemeleri güncelleme öncesinde kontrol edin. GitHub dışında barındırılan zsync adreslerinden GitHub deposu çıkarılamaz. Sayısal sürüm veya uygun GitHub Release dosyası bulunamazsa sağlayıcı hata bildirir.
+
+---
+
+## Mimari
+
+### Genel Akış
+
+```text
+┌──────────────────────────────┐
+│        arch-helper-tui       │
+│   Güncellemeler  |  Bakım    │
+└──────────────┬───────────────┘
+               │
+┌──────────────▼───────────────┐
+│        arch-helper-core      │
+│  UpdateManager / Maintenance │
+│  CommandRunner / Config      │
+└──────┬───────────────┬───────┘
+       │               │
+PackageProvider x5   Bakım taramaları x4
+```
+
+### Workspace Yapısı
+
+```text
+arch-helper/
+├── Cargo.toml                  # Workspace ve ortak lint kuralları
+├── config.example.toml         # Örnek yapılandırma
+├── clippy.toml                 # Testlerde unwrap/expect istisnası
+├── README.md
+├── LICENSE
+└── crates/
+    ├── core/                   # arch-helper-core
+    │   └── src/
+    │       ├── lib.rs
+    │       ├── command.rs
+    │       ├── config.rs
+    │       ├── error.rs
+    │       ├── maintenance.rs
+    │       ├── manager.rs
+    │       ├── models.rs
+    │       ├── provider.rs
+    │       └── providers/
+    │           ├── mod.rs
+    │           ├── pacman.rs
+    │           ├── aur.rs
+    │           ├── flatpak.rs
+    │           ├── snap.rs
+    │           ├── appimage.rs
+    │           └── appimage/discovery.rs
+    ├── tui/                    # arch-helper-tui
+    │   └── src/
+    │       ├── main.rs
+    │       ├── state.rs
+    │       ├── terminal.rs
+    │       ├── view.rs
+    │       ├── maintenance.rs
+    │       └── maintenance_view.rs
+    └── gui/                    # arch-helper-gui (şu an yer tutucu)
+        └── src/main.rs
+```
+
+| Crate / Bileşen | Görev |
+| :--- | :--- |
+| `arch-helper-core` | Sağlayıcılar, komut çalıştırma, yapılandırma, güncelleme ve bakım yöneticileri, hata modeli |
+| `arch-helper-tui` | Ratatui/crossterm tabanlı güncelleme ve sistem bakımı arayüzü |
+| `arch-helper-gui` | Masaüstü GUI için ayrılmış crate; henüz yalnızca yer tutucu mesaj basar |
+
+### Çekirdek Modüller
+
+| Modül | Sorumluluk |
+| :--- | :--- |
+| `provider.rs` | `PackageProvider` trait'i: `name`, `is_available`, `check_updates`, `build_update_command`, isteğe bağlı `item_origin` |
+| `models.rs` | `PackageSource`, `UpdateItem`, `PrivilegeLevel` (`User`, `ToolManaged`, `Root`) ve `CommandSpec` |
+| `manager.rs` | `UpdateManager`: sağlayıcıları `JoinSet` ile paralel çalıştırır, sonuçları akış olarak bildirir, zaman aşımı ve hata yalıtımı sağlar |
+| `command.rs` | `CommandRunner`: kabuk kullanmadan doğrudan süreç başlatır; sabit locale, kapalı stdin, zaman aşımı ve `kill_on_drop(true)` uygular |
+| `config.rs` | Yapılandırma yükleme, varsayılanlar, `~` genişletme ve doğrulama |
+| `error.rs` | `thiserror` tabanlı `CoreError` hata türleri |
+| `maintenance.rs` | `MaintenanceManager`: dört bakım kategorisini paralel tarar, sonuçları akış olarak bildirir |
+| `providers/` | Pacman, AUR, Flatpak, Snap ve AppImage sağlayıcıları; AppImage için ELF/SquashFS keşfi (`discovery.rs`) |
+| `tui/` | Durum yönetimi, güncelleme/bakım görünümleri, terminal oturumu ve komut yürütme |
+
+---
+
+## Güvenlik Modeli
+
+- **Kısmi yükseltme yasağı:** Pacman için seçimden bağımsız olarak her zaman tam `pacman -Syu` komutu üretilir; TUI'de tüm Pacman paketleri birlikte seçilir.
+- **Açık kullanıcı onayı:** Taramalar salt okunurdur. Güncelleme ve bakım eylemleri önce komut önizlemesi gösterilir, yalnız `y`/`Enter` onayından sonra çalıştırılır.
+- **Yetki seviyeleri:** `User` doğrudan çalışır; `ToolManaged` (AUR yardımcıları, Flatpak) yetkiyi kendi yönetir; `Root` eylemler TUI tarafından `sudo` ile çalıştırılır. AUR yardımcıları root olarak başlatılmaz.
+- **Kabuk güvenliği:** Komutlar `sh -c` olmadan program ve argüman dizisiyle çalıştırılır. Tek shell kullanımı AppImage için sabit kurulum betiğidir; dış argümanlar konumsal verilir.
+- **Girdi doğrulama:** Paket adları, systemd birimleri, GitHub depoları (`sahip/repo`) ve indirme adresleri (`https://github.com/`) doğrulanır. `-` ile başlayan kimlikler elenir.
+- **Dosya güvenliği:** AppImage taranırken çalıştırılmaz; ELF/SquashFS okumaları sınır ve checked aritmetik kontrolleriyle yapılır. Kurulumda geçici dosya `create_new` ile oluşturulur, symlink/çakışma reddedilir ve eski dosya hata halinde korunur.
+- **Rust güvenliği:** Çalışma alanında `unsafe_code = "forbid"`, Clippy'de `unwrap_used = "deny"` ve `expect_used = "deny"` tanımlıdır. `clippy.toml` yalnız testlerde `unwrap`/`expect` istisnası verir.
+
+---
+
+## Test Altyapısı
+
+Birim testleri modüllerin içinde `#[cfg(test)] mod tests` bloklarında yer alır. Testler gerçek paket yöneticisi veya ağ erişimi gerektirmez; geçici dizinler, sahte sağlayıcılar, sanal Tokio zamanı (`start_paused = true`) ve sahte `curl` betikleri kullanır.
+
+### Çalıştırma
+
+```bash
+cargo test --workspace
+cargo check --workspace
+cargo clippy --workspace
+```
+
+`cargo test --workspace` toplam **46 birim testi** çalıştırır: **42** `arch-helper-core`, **4** `arch-helper-tui`, **0** `arch-helper-gui`.
+
+### Test Kapsamı
+
+| Paket / modül | Test | Kapsam |
+| :--- | :---: | :--- |
+| `core::command` | 4 | Çıktı/çıkış kodu yakalama, sıfır dışı hata, zaman aşımı, eksik program hatası |
+| `core::config` | 1 | Örnek yapılandırmanın ayrıştırılması ve doğrulanması |
+| `core::manager` | 1 | Paralel çalışma ve zaman aşımı yalıtımı |
+| `core::maintenance` | 5 | Yetim paket eylemleri, başarısız birim ayrıştırma, `paccache` adayları, sembolik bağsız tarama, boyut biçimlendirme |
+| `core::providers` (ortak) | 6 | Ok satırı ayrıştırma, `[ignored]` atlama, bilinmeyen satır toleransı/hata, bozuk satır reddi, `ids_for` kaynak ve seçenek filtresi |
+| `core::providers::pacman` | 4 | Güncelleme ve `[ignored]` ayrıştırma, çıkış 2 = güncel, çıkış 1 = hata, bilinmeyen biçim hatası |
+| `core::providers::aur` | 3 | Yardımcı çıktısı ayrıştırma, sessiz çıkış 1 = güncel, stderr hatalı çıkış |
+| `core::providers::flatpak` | 3 | Uzak/kurulu sürüm birleştirme ve tekilleştirme, boş çıktı, bozuk çıktı hatası |
+| `core::providers::snap` | 2 | Güncelleme tablosu ayrıştırma, güncel mesajı/boş çıktı |
+| `core::providers::appimage` | 8 | Kararlı yayın seçimi, depo seçimi/önceliği, sürüm/varyant karşılaştırma, asset doğrulama, indirme komutu, kurulum betiği |
+| `core::providers::appimage::discovery` | 5 | ELF64 `.upd_info` okuma, önbellek turu, güncelleme bilgisi ayrıştırma, `.desktop` anahtarları, geçersiz ELF/SquashFS başlıkları |
+| `tui::state` + `tui::maintenance` | 4 | Akışlı sonuçlarda odak/seçim, filtre döngüsü, plan bekleme/`sudo` önizlemesi, bakım odağı/eylem döngüsü |
+| `gui` | 0 | Henüz yer tutucu |
+
+---
+
+## Yol Haritası
+
+### Tamamlanan Aşamalar
+
+- [x] Cargo workspace ve `arch-helper-core` trait mimarisi
+- [x] Pacman (`checkupdates`), AUR (`paru`/`yay`), Flatpak ve Snap sağlayıcıları
+- [x] AppImage otomatik depo keşfi, sürüm tespiti ve GitHub Releases güncelleme denetimi
+- [x] Etkileşimli Ratatui TUI: güncelleme listesi, seçim, filtre, komut önizleme/onay ve sıralı çalıştırma
+- [x] Sistem bakımı: yetim paketler, paket önbelleği, başarısız birimler, `.pacnew`/`.pacsave` farkları
+- [x] Paylaşılan ayrıştırıcılar, AppImage keşfi, komut çalıştırıcı ve TUI durumu için birim testleri
+
+### Faz 1: Güvenlik ve Doğrulama
+
+- [ ] Güncelleme öncesi kritik Arch Linux haberleri RSS kontrolü
+- [ ] AppImage indirmeleri için imza doğrulama ve eski sürüm yedekleme
+- [ ] AUR güncellemelerinde değişen betik dosyaları için fark görüntüleme
+
+### Faz 2: İleri Düzey Sistem Bakımı
+
+- [ ] Yerel önbellekten eski paket sürümüne geri dönme aracı
+- [ ] Depo aynaları için hız ve güncellik testi
+- [ ] Çekirdek güncellemesi sonrası yeniden başlatma ve DKMS modül denetimi
+- [ ] Kurulu paketler için eksik isteğe bağlı bağımlılık taraması
+
+### Faz 3: Otomasyon ve Masaüstü Desteği
+
+- [ ] Arka plan bildirimleri ve JSON çıktısı sunan arayüzsüz CLI modu
+- [ ] Güncelleme öncesi otomatik sistem anlık görüntüsü (snapshot) kancası
+- [ ] Wayland uyumlu hafif masaüstü grafik arayüzü
+
+---
+
+## Lisans
+
+Bu proje GPL-3.0 lisansı ile lisanslanmıştır. Ayrıntılar için [LICENSE](LICENSE) dosyasına bakın.
