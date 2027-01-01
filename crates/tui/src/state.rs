@@ -1,8 +1,8 @@
 use std::collections::HashSet;
 
 use arch_helper_core::{
-    CommandSpec, PackageSource, PrivilegeLevel, ProviderReport, ProviderStatus, UpdateItem,
-    UpdateManager,
+    CommandSpec, NewsItem, PackageSource, PrivilegeLevel, ProviderReport, ProviderStatus,
+    UpdateItem, UpdateManager,
 };
 
 pub const SOURCES: [PackageSource; 5] = [
@@ -51,6 +51,13 @@ pub enum ScanStatus {
     Failed(String),
 }
 
+pub enum NewsStatus {
+    Disabled,
+    Scanning,
+    Ready(Vec<NewsItem>),
+    Failed(String),
+}
+
 pub struct PlannedCommand {
     pub source: PackageSource,
     pub spec: CommandSpec,
@@ -66,6 +73,9 @@ pub struct App {
     pub popup_scroll: u16,
     pub errors_open: bool,
     pub message: Option<String>,
+    pub news: NewsStatus,
+    pub news_open: bool,
+    pub news_scroll: u16,
 }
 
 impl App {
@@ -89,6 +99,9 @@ impl App {
             popup_scroll: 0,
             errors_open: false,
             message: None,
+            news: NewsStatus::Disabled,
+            news_open: false,
+            news_scroll: 0,
         }
     }
 
@@ -213,9 +226,26 @@ impl App {
         }
     }
 
+    pub fn news_scanning(&self) -> bool {
+        matches!(self.news, NewsStatus::Scanning)
+    }
+
+    pub fn critical_news(&self) -> Vec<&NewsItem> {
+        match &self.news {
+            NewsStatus::Ready(items) => items.iter().filter(|item| item.critical).collect(),
+            NewsStatus::Disabled | NewsStatus::Scanning | NewsStatus::Failed(_) => Vec::new(),
+        }
+    }
+
     pub fn plan(&self, manager: &UpdateManager) -> Result<Vec<PlannedCommand>, String> {
         if self.scanning() {
             return Err("Güncelleme için taramanın tamamlanmasını bekleyin.".into());
+        }
+        if self.news_scanning() {
+            return Err(
+                "Arch Linux haberleri denetleniyor; güncelleme için taramanın tamamlanmasını bekleyin."
+                    .into(),
+            );
         }
         let mut plan = Vec::new();
         for source in SOURCES {
@@ -369,5 +399,36 @@ mod tests {
         assert!(
             matches!(plan, Ok(ref commands) if commands.first().is_some_and(|c| command_text(&c.spec, true) == "sudo pacman -Syu"))
         );
+    }
+
+    #[test]
+    fn news_scan_blocks_plan_and_critical_items_are_exposed() {
+        let manager = UpdateManager::new(&Config::default());
+        let mut app = App::new(&manager);
+        app.report(report(
+            PackageSource::Pacman,
+            vec![item(PackageSource::Pacman, "linux")],
+        ));
+        app.scan_aborted();
+        app.news = NewsStatus::Scanning;
+        assert!(app.plan(&manager).is_err());
+        app.news = NewsStatus::Ready(vec![
+            NewsItem {
+                title: "Manual intervention required".into(),
+                link: "https://archlinux.org/news/example/".into(),
+                published: None,
+                summary: String::new(),
+                critical: true,
+            },
+            NewsItem {
+                title: "Delays in onboarding".into(),
+                link: "https://archlinux.org/news/other/".into(),
+                published: None,
+                summary: String::new(),
+                critical: false,
+            },
+        ]);
+        assert_eq!(app.critical_news().len(), 1);
+        assert!(app.plan(&manager).is_ok());
     }
 }

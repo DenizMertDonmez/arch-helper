@@ -14,6 +14,7 @@
 - **Modüler arayüz:** Terminal kullanıcı arayüzü (Ratatui) güncelleme ve sistem bakımı sekmeleri sunar; masaüstü GUI için ortak çekirdek altyapı hazırdır.
 - **AppImage otomatik keşfi:** Dosyalar çalıştırılmadan ELF/SquashFS bilgileri okunur, GitHub depoları ve kararlı sürümler denetlenir.
 - **Sistem bakımı:** Yetim paketler, paket önbelleği, başarısız systemd birimleri ve `.pacnew`/`.pacsave` dosyaları tek ekrandan incelenir.
+- **Kritik haber denetimi:** Güncelleme öncesi Arch Linux RSS haber akışı (`archlinux.org/feeds/news/`) okunur; kritik görülen haberler onay ekranında uyarı olarak gösterilir.
 
 ---
 
@@ -42,7 +43,7 @@ Ortak davranışlar:
 | :--- | :--- | :--- |
 | **Rust 1.86+** | Zorunlu | Derleme ve çalıştırma |
 | **pacman-contrib** | Zorunlu | Pacman denetimi için `checkupdates`; bakım için `paccache` ve `pacdiff` |
-| **curl** | AppImage için zorunlu | GitHub API sorguları ve indirme |
+| **curl** | AppImage ve haberler için zorunlu | GitHub API sorguları, indirme ve RSS akışı |
 | **squashfs-tools** | AppImage metadata için gerekli | Sürümsüz adlarda `unsquashfs -cat` ile `.desktop` okuma |
 | **paru** veya **yay** | İsteğe bağlı | AUR desteği |
 | **flatpak** | İsteğe bağlı | Flatpak desteği |
@@ -82,6 +83,10 @@ directory = "~/Applications"
 [appimage.repos]
 # "AppImage adı" = "sahip/repo"
 "Obsidian" = "obsidianmd/obsidian-releases"
+
+[news]
+enabled = true
+url = "https://archlinux.org/feeds/news/"
 ```
 
 | Ayar | Varsayılan | Açıklama |
@@ -91,6 +96,8 @@ directory = "~/Applications"
 | `aur_helper` | boş | Tercih edilen AUR yardımcısı (`paru` veya `yay`) |
 | `appimage.directory` | `~/Applications` | Taranacak AppImage dizini; `~` genişletilir |
 | `appimage.repos` | `{}` | AppImage adı ile GitHub `sahip/repo` eşlemesi; biçim doğrulanır |
+| `news.enabled` | `true` | Güncelleme öncesi Arch Linux haber RSS denetimi |
+| `news.url` | `https://archlinux.org/feeds/news/` | RSS akışı adresi; yalnız `https://` kabul edilir |
 
 ---
 
@@ -108,6 +115,7 @@ directory = "~/Applications"
 | `Tab` | Kaynak filtresini döndür |
 | `r` | Yeniden tara |
 | `e` | Tarama hatalarını göster |
+| `h` | Arch Linux haberlerini göster |
 | `Enter` veya `u` | Güncelleme komutlarını önizle |
 | `y` / `Enter` | Önizlemeyi onayla ve çalıştır |
 | `n` / `Esc` | Önizlemeyi iptal et |
@@ -117,6 +125,7 @@ directory = "~/Applications"
 - Komutlar kaynak sırasıyla çalıştırılır ve ilk başarısız komutta durur.
 - Çalıştırma sırasında arayüz askıya alınır; terminal çıktısı ve parola istemleri normal terminalde görünür. Enter'a bastıktan sonra arayüz yeniden taranır.
 - AppImage sağlayıcısı son beş GitHub yayını arasından `.AppImage` içeren en yeni kararlı yayını seçer; uygun yayın yoksa güncelleme listelemez.
+- Haber denetimi tamamlanmadan güncelleme önizlemesi açılmaz. `news.enabled = false` ise denetim "Kapalı" olarak atlanır.
 
 ### Sistem Bakımı Ekranı
 
@@ -161,6 +170,16 @@ Sürüm önce dosya adından okunur. Dosya adı sürümsüzse SquashFS içindeki
 
 Yıldız sayısı bir deponun resmî olduğunu kanıtlamaz. Otomatik bulunan eşlemeleri güncelleme öncesinde kontrol edin. GitHub dışında barındırılan zsync adreslerinden GitHub deposu çıkarılamaz. Sayısal sürüm veya uygun GitHub Release dosyası bulunamazsa sağlayıcı hata bildirir.
 
+### Arch Linux Haber Denetimi
+
+`archlinux.org/feeds/news/` RSS akışı `curl` ile indirilir; en yeni 10 haber başlık, bağlantı, yayın tarihi ve özetle ayrıştırılır. Akış `check_timeout_secs` süresi içinde okunamazsa veya tanınmayan biçimdeyse hata raporlanır; bu hata güncellemeyi engellemez, onay penceresinde ve `e` ile açılan hata listesinde görünür.
+
+Başlık veya özette aşağıdaki ifadelerden biri geçen haberler kritik olarak işaretlenir:
+
+`manual intervention`, `manual action`, `manual step`, `requires manual`, `require manual`, `must be updated`, `must be replaced`, `to be replaced`, `breaking`, `critical`, `data loss`, `unbootable`, `boot failure`, `fails to boot`, `remote code execution`, `security advisory`, `cve-`, `downgrade`, `incompatible`, `reinstall`, `migrat`, `keyring`, `urgent`.
+
+Bu liste sezgiseldir; hiçbir haberi kaçırmayacağı garanti edilmez. Güncelleme onay penceresinde kritik haberler başlık ve bağlantılarıyla uyarı olarak listelenir, `h` ile tüm son haberler kaydırılabilir pencerede okunabilir. Akış metnindeki HTML etiketleri kaldırılır, XML/HTML varlıkları çözülür, denetim karakterleri temizlenir ve metin uzunlukları sınırlanır.
+
 ---
 
 ## Mimari
@@ -176,10 +195,11 @@ Yıldız sayısı bir deponun resmî olduğunu kanıtlamaz. Otomatik bulunan eş
 ┌──────────────▼───────────────┐
 │        arch-helper-core      │
 │  UpdateManager / Maintenance │
-│  CommandRunner / Config      │
+│  NewsChecker / CommandRunner │
+│  Config                      │
 └──────┬───────────────┬───────┘
        │               │
-PackageProvider x5   Bakım taramaları x4
+PackageProvider x5   Bakım taramaları x4   Arch haber RSS
 ```
 
 ### Workspace Yapısı
@@ -201,6 +221,7 @@ arch-helper/
     │       ├── maintenance.rs
     │       ├── manager.rs
     │       ├── models.rs
+    │       ├── news.rs
     │       ├── provider.rs
     │       └── providers/
     │           ├── mod.rs
@@ -224,8 +245,8 @@ arch-helper/
 
 | Crate / Bileşen | Görev |
 | :--- | :--- |
-| `arch-helper-core` | Sağlayıcılar, komut çalıştırma, yapılandırma, güncelleme ve bakım yöneticileri, hata modeli |
-| `arch-helper-tui` | Ratatui/crossterm tabanlı güncelleme ve sistem bakımı arayüzü |
+| `arch-helper-core` | Sağlayıcılar, komut çalıştırma, yapılandırma, güncelleme/bakım yöneticileri, Arch haber denetimi, hata modeli |
+| `arch-helper-tui` | Ratatui/crossterm tabanlı güncelleme, sistem bakımı ve haber arayüzü |
 | `arch-helper-gui` | Masaüstü GUI için ayrılmış crate; henüz yalnızca yer tutucu mesaj basar |
 
 ### Çekirdek Modüller
@@ -239,8 +260,9 @@ arch-helper/
 | `config.rs` | Yapılandırma yükleme, varsayılanlar, `~` genişletme ve doğrulama |
 | `error.rs` | `thiserror` tabanlı `CoreError` hata türleri |
 | `maintenance.rs` | `MaintenanceManager`: dört bakım kategorisini paralel tarar, sonuçları akış olarak bildirir |
+| `news.rs` | `NewsChecker`: Arch Linux RSS akışını `curl` ile indirir, ayrıştırır ve kritik haberleri sezgisel olarak işaretler |
 | `providers/` | Pacman, AUR, Flatpak, Snap ve AppImage sağlayıcıları; AppImage için ELF/SquashFS keşfi (`discovery.rs`) |
-| `tui/` | Durum yönetimi, güncelleme/bakım görünümleri, terminal oturumu ve komut yürütme |
+| `tui/` | Durum yönetimi, güncelleme/bakım/haber görünümleri, terminal oturumu ve komut yürütme |
 
 ---
 
@@ -248,6 +270,7 @@ arch-helper/
 
 - **Kısmi yükseltme yasağı:** Pacman için seçimden bağımsız olarak her zaman tam `pacman -Syu` komutu üretilir; TUI'de tüm Pacman paketleri birlikte seçilir.
 - **Açık kullanıcı onayı:** Taramalar salt okunurdur. Güncelleme ve bakım eylemleri önce komut önizlemesi gösterilir, yalnız `y`/`Enter` onayından sonra çalıştırılır.
+- **Haber akışı güvenliği:** `news.url` yalnız `https://` kabul eder. RSS akışı kabuksuz `curl` ile (`--fail --location --max-time`, URL'den önce `--`) indirilir; başlık ve özetteki HTML etiketleri kaldırılır, denetim karakterleri temizlenir, öğe ve metin uzunlukları sınırlanır. Kritik haberler güncelleme onayından önce gösterilir.
 - **Yetki seviyeleri:** `User` doğrudan çalışır; `ToolManaged` (AUR yardımcıları, Flatpak) yetkiyi kendi yönetir; `Root` eylemler TUI tarafından `sudo` ile çalıştırılır. AUR yardımcıları root olarak başlatılmaz.
 - **Kabuk güvenliği:** Komutlar `sh -c` olmadan program ve argüman dizisiyle çalıştırılır. Tek shell kullanımı AppImage için sabit kurulum betiğidir; dış argümanlar konumsal verilir.
 - **Girdi doğrulama:** Paket adları, systemd birimleri, GitHub depoları (`sahip/repo`) ve indirme adresleri (`https://github.com/`) doğrulanır. `-` ile başlayan kimlikler elenir.
@@ -268,16 +291,17 @@ cargo check --workspace
 cargo clippy --workspace
 ```
 
-`cargo test --workspace` toplam **46 birim testi** çalıştırır: **42** `arch-helper-core`, **4** `arch-helper-tui`, **0** `arch-helper-gui`.
+`cargo test --workspace` toplam **54 birim testi** çalıştırır: **49** `arch-helper-core`, **5** `arch-helper-tui`, **0** `arch-helper-gui`.
 
 ### Test Kapsamı
 
 | Paket / modül | Test | Kapsam |
 | :--- | :---: | :--- |
 | `core::command` | 4 | Çıktı/çıkış kodu yakalama, sıfır dışı hata, zaman aşımı, eksik program hatası |
-| `core::config` | 1 | Örnek yapılandırmanın ayrıştırılması ve doğrulanması |
+| `core::config` | 2 | Örnek yapılandırmanın ayrıştırılması ve doğrulanması, haber URL kuralları ve varsayılanları |
 | `core::manager` | 1 | Paralel çalışma ve zaman aşımı yalıtımı |
 | `core::maintenance` | 5 | Yetim paket eylemleri, başarısız birim ayrıştırma, `paccache` adayları, sembolik bağsız tarama, boyut biçimlendirme |
+| `core::news` | 6 | RSS/CDATA ve varlık çözümleme, HTML temizleme, kritik haber sezgiseli, bozuk akış hatası, denetim karakteri/uzunluk sınırları, öğe sayısı sınırı |
 | `core::providers` (ortak) | 6 | Ok satırı ayrıştırma, `[ignored]` atlama, bilinmeyen satır toleransı/hata, bozuk satır reddi, `ids_for` kaynak ve seçenek filtresi |
 | `core::providers::pacman` | 4 | Güncelleme ve `[ignored]` ayrıştırma, çıkış 2 = güncel, çıkış 1 = hata, bilinmeyen biçim hatası |
 | `core::providers::aur` | 3 | Yardımcı çıktısı ayrıştırma, sessiz çıkış 1 = güncel, stderr hatalı çıkış |
@@ -285,7 +309,7 @@ cargo clippy --workspace
 | `core::providers::snap` | 2 | Güncelleme tablosu ayrıştırma, güncel mesajı/boş çıktı |
 | `core::providers::appimage` | 8 | Kararlı yayın seçimi, depo seçimi/önceliği, sürüm/varyant karşılaştırma, asset doğrulama, indirme komutu, kurulum betiği |
 | `core::providers::appimage::discovery` | 5 | ELF64 `.upd_info` okuma, önbellek turu, güncelleme bilgisi ayrıştırma, `.desktop` anahtarları, geçersiz ELF/SquashFS başlıkları |
-| `tui::state` + `tui::maintenance` | 4 | Akışlı sonuçlarda odak/seçim, filtre döngüsü, plan bekleme/`sudo` önizlemesi, bakım odağı/eylem döngüsü |
+| `tui::state` + `tui::maintenance` | 5 | Akışlı sonuçlarda odak/seçim, filtre döngüsü, plan bekleme/`sudo` önizlemesi, bakım odağı/eylem döngüsü, haber taraması bekleme/kritik haber listesi |
 | `gui` | 0 | Henüz yer tutucu |
 
 ---
@@ -299,11 +323,11 @@ cargo clippy --workspace
 - [x] AppImage otomatik depo keşfi, sürüm tespiti ve GitHub Releases güncelleme denetimi
 - [x] Etkileşimli Ratatui TUI: güncelleme listesi, seçim, filtre, komut önizleme/onay ve sıralı çalıştırma
 - [x] Sistem bakımı: yetim paketler, paket önbelleği, başarısız birimler, `.pacnew`/`.pacsave` farkları
+- [x] Güncelleme öncesi kritik Arch Linux haberleri RSS kontrolü
 - [x] Paylaşılan ayrıştırıcılar, AppImage keşfi, komut çalıştırıcı ve TUI durumu için birim testleri
 
 ### Faz 1: Güvenlik ve Doğrulama
 
-- [ ] Güncelleme öncesi kritik Arch Linux haberleri RSS kontrolü
 - [ ] AppImage indirmeleri için imza doğrulama ve eski sürüm yedekleme
 - [ ] AUR güncellemelerinde değişen betik dosyaları için fark görüntüleme
 

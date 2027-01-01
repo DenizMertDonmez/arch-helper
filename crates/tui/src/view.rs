@@ -5,7 +5,7 @@ use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap};
 use ratatui::Frame;
 
-use crate::state::{command_text, index, label, tag, App, ScanStatus, SOURCES};
+use crate::state::{command_text, index, label, tag, App, NewsStatus, ScanStatus, SOURCES};
 
 pub(crate) fn panel(title: &str) -> Block<'_> {
     Block::default().title(title).borders(Borders::ALL)
@@ -50,7 +50,7 @@ fn draw_updates(
     list: &mut ListState,
 ) {
     let sections = Layout::vertical([
-        Constraint::Length(4),
+        Constraint::Length(5),
         Constraint::Min(5),
         Constraint::Length(4),
     ])
@@ -72,6 +72,23 @@ fn draw_updates(
         }
         summary.push(Line::from(spans));
     }
+    let (news_text, news_color) = match &app.news {
+        NewsStatus::Disabled => ("Kapalı".to_owned(), Color::DarkGray),
+        NewsStatus::Scanning => ("Taranıyor...".to_owned(), Color::Yellow),
+        NewsStatus::Ready(items) => {
+            let critical = app.critical_news().len();
+            if critical > 0 {
+                (format!("{critical} kritik haber · h ile oku"), Color::Red)
+            } else {
+                (format!("{} haber · kritik yok", items.len()), Color::Green)
+            }
+        }
+        NewsStatus::Failed(_) => ("Hata (e: ayrıntı)".to_owned(), Color::Red),
+    };
+    summary.push(Line::from(Span::styled(
+        format!(" Arch Linux haberleri: {news_text}"),
+        Style::default().fg(news_color),
+    )));
     frame.render_widget(
         Paragraph::new(Text::from(summary)).block(panel("Kaynaklar")),
         sections[0],
@@ -165,7 +182,7 @@ fn draw_updates(
     );
 
     let help = app.message.as_deref().unwrap_or(
-        "↑/↓ veya j/k gezin  Space seç  a tümü  Tab filtre\nr tara  e hatalar  Enter/u güncelle  q çık",
+        "↑/↓ veya j/k gezin  Space seç  a tümü  Tab filtre\nr tara  h haberler  e hatalar  Enter/u güncelle  q çık",
     );
     frame.render_widget(
         Paragraph::new(help)
@@ -177,13 +194,16 @@ fn draw_updates(
     if app.errors_open {
         let popup = centered(area, 80, 65);
         frame.render_widget(Clear, popup);
-        let errors: Vec<_> = SOURCES
+        let mut errors: Vec<_> = SOURCES
             .iter()
             .filter_map(|source| match &app.statuses[index(*source)] {
                 ScanStatus::Failed(error) => Some(format!("{}: {error}", label(*source))),
                 _ => None,
             })
             .collect();
+        if let NewsStatus::Failed(error) = &app.news {
+            errors.push(format!("Arch haberleri: {error}"));
+        }
         let text = if errors.is_empty() {
             "Tarama hatası yok.".to_owned()
         } else {
@@ -204,6 +224,23 @@ fn draw_updates(
             "Komutlar sırayla çalıştırılacak.".to_owned(),
             String::new(),
         ];
+        match &app.news {
+            NewsStatus::Failed(error) => {
+                text.push(format!("Kritik haber denetimi başarısız: {error}"));
+                text.push(String::new());
+            }
+            NewsStatus::Ready(_) => {
+                let critical = app.critical_news();
+                if !critical.is_empty() {
+                    text.push("Kritik Arch Linux haberleri (güncellemeden önce okuyun):".into());
+                    for item in &critical {
+                        text.push(format!("• {} — {}", item.title, item.link));
+                    }
+                    text.push(String::new());
+                }
+            }
+            NewsStatus::Disabled | NewsStatus::Scanning => {}
+        }
         for command in plan {
             text.push(format!("{}:", label(command.source)));
             text.push(command_text(&command.spec, false));
@@ -217,6 +254,49 @@ fn draw_updates(
                 .scroll((app.popup_scroll, 0)),
             popup,
         );
+    }
+    if app.news_open {
+        let popup = centered(area, 85, 80);
+        frame.render_widget(Clear, popup);
+        frame.render_widget(
+            Paragraph::new(news_popup_text(&app.news))
+                .block(panel("Arch Linux haberleri · ↑/↓ kaydır · Esc kapat"))
+                .wrap(Wrap { trim: false })
+                .scroll((app.news_scroll, 0)),
+            popup,
+        );
+    }
+}
+
+fn news_popup_text(news: &NewsStatus) -> String {
+    match news {
+        NewsStatus::Disabled => "Haber denetimi kapalı (config: news.enabled = false).".into(),
+        NewsStatus::Scanning => "Arch Linux haberleri taranıyor...".into(),
+        NewsStatus::Failed(error) => format!("Haberler denetlenemedi: {error}"),
+        NewsStatus::Ready(items) => {
+            let mut lines = Vec::new();
+            for item in items {
+                let mark = if item.critical {
+                    "[KRİTİK]"
+                } else {
+                    "[bilgi]"
+                };
+                lines.push(format!("{mark} {}", item.title));
+                if let Some(published) = &item.published {
+                    lines.push(format!("Yayın: {published}"));
+                }
+                lines.push(item.link.clone());
+                if !item.summary.is_empty() {
+                    lines.push(item.summary.clone());
+                }
+                lines.push(String::new());
+            }
+            if lines.is_empty() {
+                "Haber bulunamadı.".into()
+            } else {
+                lines.join("\n")
+            }
+        }
     }
 }
 

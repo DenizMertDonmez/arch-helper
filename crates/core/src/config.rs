@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::news::DEFAULT_NEWS_URL;
 use crate::{CoreError, PackageSource};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -21,6 +22,7 @@ pub struct Config {
     pub disabled: Vec<PackageSource>,
     pub aur_helper: Option<AurHelper>,
     pub appimage: AppImageConfig,
+    pub news: NewsConfig,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -31,6 +33,13 @@ pub struct AppImageConfig {
     pub repos: BTreeMap<String, String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct NewsConfig {
+    pub enabled: bool,
+    pub url: String,
+}
+
 impl Default for Config {
     fn default() -> Self {
         Self {
@@ -38,6 +47,7 @@ impl Default for Config {
             disabled: Vec::new(),
             aur_helper: None,
             appimage: AppImageConfig::default(),
+            news: NewsConfig::default(),
         }
     }
 }
@@ -47,6 +57,15 @@ impl Default for AppImageConfig {
         Self {
             directory: PathBuf::from("~/Applications"),
             repos: BTreeMap::new(),
+        }
+    }
+}
+
+impl Default for NewsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            url: DEFAULT_NEWS_URL.to_owned(),
         }
     }
 }
@@ -103,6 +122,19 @@ impl Config {
                 )));
             }
         }
+        let news_url_valid = self.news.url.starts_with("https://")
+            && self.news.url.len() > "https://".len()
+            && !self
+                .news
+                .url
+                .chars()
+                .any(|ch| ch.is_control() || ch.is_whitespace());
+        if !news_url_valid {
+            return Err(CoreError::InvalidConfig(format!(
+                "news.url https:// ile başlayan geçerli bir adres olmalı, bulunan: {}",
+                self.news.url
+            )));
+        }
         Ok(())
     }
 }
@@ -122,5 +154,22 @@ mod tests {
     fn example_config_is_valid() {
         let config: Config = toml::from_str(include_str!("../../../config.example.toml")).unwrap();
         assert!(config.validate().is_ok());
+    }
+
+    #[test]
+    fn news_defaults_and_url_validation() {
+        let mut config = Config::default();
+        assert!(config.news.enabled);
+        assert_eq!(config.news.url, DEFAULT_NEWS_URL);
+        assert!(config.validate().is_ok());
+        config.news.url = "http://example.org/feed".into();
+        assert!(matches!(
+            config.validate(),
+            Err(CoreError::InvalidConfig(_))
+        ));
+        config.news.url = "https://example.org/feed with space".into();
+        assert!(config.validate().is_err());
+        config.news.url = "https://".into();
+        assert!(config.validate().is_err());
     }
 }

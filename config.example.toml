@@ -9,3 +9,7 @@ directory = "~/Applications"
 [appimage.repos]
 # "AppImage adı" = "sahip/repo"
 "Obsidian" = "obsidianmd/obsidian-releases"
+
+[news]
+enabled = true
+url = "https://archlinux.org/feeds/news/"

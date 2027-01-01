@@ -10,7 +10,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use arch_helper_core::{
-    CommandSpec, Config, MaintenanceManager, MaintenanceReport, ProviderReport, UpdateManager,
+    CommandSpec, Config, MaintenanceManager, MaintenanceReport, NewsChecker, ProviderReport,
+    UpdateManager,
 };
 use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use ratatui::widgets::ListState;
@@ -18,7 +19,7 @@ use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
 use maintenance::{Maintenance, Tab};
-use state::App;
+use state::{App, NewsStatus};
 use terminal::{execute_commands, Session};
 
 struct Scan {
@@ -119,6 +120,75 @@ impl Drop for MaintenanceScan {
     }
 }
 
+struct NewsScan {
+    status: mpsc::UnboundedReceiver<NewsStatus>,
+    task: JoinHandle<()>,
+    finished: bool,
+}
+
+impl NewsScan {
+    fn start(config: &Config) -> Self {
+        let config = config.clone();
+        let (sender, status) = mpsc::unbounded_channel();
+        let task = tokio::spawn(async move {
+            let checker =
+                NewsChecker::new(&config.news, Duration::from_secs(config.check_timeout_secs));
+            let result = if checker.is_available() {
+                match checker.check().await {
+                    Ok(items) => NewsStatus::Ready(items),
+                    Err(error) => NewsStatus::Failed(error.to_string()),
+                }
+            } else {
+                NewsStatus::Failed("curl bulunamadı; Arch Linux haberleri denetlenemedi.".into())
+            };
+            let _ = sender.send(result);
+        });
+        Self {
+            status,
+            task,
+            finished: false,
+        }
+    }
+
+    fn update(&mut self, app: &mut App) -> bool {
+        let mut changed = false;
+        while let Ok(status) = self.status.try_recv() {
+            app.news = status;
+            changed = true;
+        }
+        if !self.finished && self.task.is_finished() {
+            while let Ok(status) = self.status.try_recv() {
+                app.news = status;
+                changed = true;
+            }
+            self.finished = true;
+            if app.news_scanning() {
+                app.news = NewsStatus::Failed("Haber tarama görevi sonlandı".into());
+                changed = true;
+            }
+        }
+        changed
+    }
+}
+
+impl Drop for NewsScan {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+fn start_news(config: &Config, app: &mut App) -> Option<NewsScan> {
+    app.news_open = false;
+    app.news_scroll = 0;
+    if config.news.enabled {
+        app.news = NewsStatus::Scanning;
+        Some(NewsScan::start(config))
+    } else {
+        app.news = NewsStatus::Disabled;
+        None
+    }
+}
+
 fn run_interactive<'a>(
     session: &mut Session,
     commands: impl IntoIterator<Item = &'a CommandSpec>,
@@ -149,6 +219,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     }
     let config = Config::load()?;
     let (mut manager, mut app, mut scan) = restart(&config);
+    let mut news_scan = start_news(&config, &mut app);
     let mut session = Session::enter()?;
     let mut list = ListState::default();
     let mut maintenance = Maintenance::default();
@@ -161,6 +232,9 @@ async fn main() -> Result<(), Box<dyn Error>> {
         dirty |= scan.update(&mut app);
         if let Some(scan) = maintenance_scan.as_mut() {
             dirty |= scan.update(&mut maintenance);
+        }
+        if let Some(scan) = news_scan.as_mut() {
+            dirty |= scan.update(&mut app);
         }
         while event::poll(Duration::ZERO)? {
             dirty = true;
@@ -198,6 +272,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
                                 run_interactive(&mut session, [&action.command])?;
                                 drop(scan);
                                 (manager, app, scan) = restart(&config);
+                                news_scan = start_news(&config, &mut app);
                                 maintenance_scan = Some(MaintenanceScan::start(&config));
                                 maintenance = Maintenance::default();
                                 list = ListState::default();
@@ -217,7 +292,9 @@ async fn main() -> Result<(), Box<dyn Error>> {
                 _ => None,
             };
             // Onay ve hata pencereleri kapalıyken sekme değiştirilebilir.
-            if let Some(next) = next_tab.filter(|_| app.popup.is_none() && !app.errors_open) {
+            if let Some(next) =
+                next_tab.filter(|_| app.popup.is_none() && !app.errors_open && !app.news_open)
+            {
                 if next != tab {
                     tab = next;
                     list = ListState::default();
@@ -263,6 +340,21 @@ async fn main() -> Result<(), Box<dyn Error>> {
                 }
                 continue;
             }
+            if app.news_open {
+                match key.code {
+                    KeyCode::Esc | KeyCode::Char('h' | 'q') | KeyCode::Enter => {
+                        app.news_open = false
+                    }
+                    KeyCode::Up | KeyCode::Char('k') => {
+                        app.news_scroll = app.news_scroll.saturating_sub(1)
+                    }
+                    KeyCode::Down | KeyCode::Char('j') => {
+                        app.news_scroll = app.news_scroll.saturating_add(1)
+                    }
+                    _ => {}
+                }
+                continue;
+            }
             if app.popup.is_some() {
                 match key.code {
                     KeyCode::Esc | KeyCode::Char('n' | 'q') => {
@@ -283,6 +375,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
                             )?;
                             drop(scan);
                             (manager, app, scan) = restart(&config);
+                            news_scan = start_news(&config, &mut app);
                             if maintenance_scan.is_some() {
                                 maintenance = Maintenance::default();
                                 maintenance_scan = None;
@@ -303,9 +396,14 @@ async fn main() -> Result<(), Box<dyn Error>> {
                 KeyCode::Char('a') => app.toggle_all(),
                 KeyCode::Tab => app.next_filter(),
                 KeyCode::Char('e') => app.errors_open = true,
+                KeyCode::Char('h') => {
+                    app.news_open = true;
+                    app.news_scroll = 0;
+                }
                 KeyCode::Char('r') => {
                     drop(scan);
                     (manager, app, scan) = restart(&config);
+                    news_scan = start_news(&config, &mut app);
                     list = ListState::default();
                 }
                 KeyCode::Enter | KeyCode::Char('u') => match app.plan(&manager) {
