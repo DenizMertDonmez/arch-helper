@@ -31,6 +31,10 @@ pub struct AppImageConfig {
     pub directory: PathBuf,
     /// AppImage adı -> GitHub "sahip/repo"
     pub repos: BTreeMap<String, String>,
+    /// İndirme öncesi GitHub SHA-256 özeti veya `.sig`/`.asc` imza doğrulaması.
+    pub verify: bool,
+    /// Güncellemede eski dosyayı `<dosya>.bak` olarak sakla.
+    pub backup: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -57,6 +61,8 @@ impl Default for AppImageConfig {
         Self {
             directory: PathBuf::from("~/Applications"),
             repos: BTreeMap::new(),
+            verify: true,
+            backup: true,
         }
     }
 }
@@ -153,6 +159,8 @@ mod tests {
     #[test]
     fn example_config_is_valid() {
         let config: Config = toml::from_str(include_str!("../../../config.example.toml")).unwrap();
+        assert!(config.appimage.verify);
+        assert!(config.appimage.backup);
         assert!(config.validate().is_ok());
     }
 

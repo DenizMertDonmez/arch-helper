@@ -12,7 +12,7 @@
 - **Yalıtılmış çekirdek:** İş mantığı arayüzden tamamen ayrı `arch-helper-core` kütüphanesinde tutulur. Kısmi sistem yükseltmeleri engellenir ve yetki gerektiren işlemler açık kullanıcı onayına sunulur.
 - **Güvenli Rust kuralları:** `unsafe` kod blokları derleyici seviyesinde, `unwrap`/`expect` kullanımı Clippy seviyesinde yasaklanmıştır.
 - **Modüler arayüz:** Terminal kullanıcı arayüzü (Ratatui) güncelleme ve sistem bakımı sekmeleri sunar; masaüstü GUI için ortak çekirdek altyapı hazırdır.
-- **AppImage otomatik keşfi:** Dosyalar çalıştırılmadan ELF/SquashFS bilgileri okunur, GitHub depoları ve kararlı sürümler denetlenir.
+- **AppImage otomatik keşfi ve doğrulama:** Dosyalar çalıştırılmadan ELF/SquashFS bilgileri okunur, GitHub depoları ve kararlı sürümler denetlenir; indirilen dosya GitHub SHA-256 özeti veya `.sig`/`.asc` GPG imzasıyla doğrulanır ve eski sürüm `.bak` olarak saklanır.
 - **Sistem bakımı:** Yetim paketler, paket önbelleği, başarısız systemd birimleri ve `.pacnew`/`.pacsave` dosyaları tek ekrandan incelenir.
 - **Kritik haber denetimi:** Güncelleme öncesi Arch Linux RSS haber akışı (`archlinux.org/feeds/news/`) okunur; kritik görülen haberler onay ekranında uyarı olarak gösterilir.
 
@@ -26,7 +26,7 @@
 | **AUR** | `<yardımcı> -Qua --color never` (`paru` / `yay`; sessiz çıkış 1 = güncel) | `<yardımcı> -S --needed <paket...>` | ToolManaged (root değil) |
 | **Flatpak** | `flatpak remote-ls --updates ...` + `flatpak list ...` (kimlik `uygulama//dal`) | `flatpak update <id...>` | ToolManaged |
 | **Snap** | `snap refresh --list` + `snap list` | `snap refresh <id...>` | Root (`sudo`) |
-| **AppImage** | Dizin taraması + ELF `.upd_info` + GitHub Releases | Kullanıcı düzeyinde kurulum betiği | User |
+| **AppImage** | Dizin taraması + ELF `.upd_info` + GitHub Releases | Kullanıcı düzeyinde doğrulanan kurulum betiği (eski sürüm `.bak` yedeği) | User |
 
 Ortak davranışlar:
 
@@ -45,6 +45,8 @@ Ortak davranışlar:
 | **pacman-contrib** | Zorunlu | Pacman denetimi için `checkupdates`; bakım için `paccache` ve `pacdiff` |
 | **curl** | AppImage ve haberler için zorunlu | GitHub API sorguları, indirme ve RSS akışı |
 | **squashfs-tools** | AppImage metadata için gerekli | Sürümsüz adlarda `unsquashfs -cat` ile `.desktop` okuma |
+| **coreutils** | Zorunlu | AppImage SHA-256 doğrulaması için `sha256sum` |
+| **gpg** (`gnupg`) | İmzalı AppImage için gerekli | `.sig`/`.asc` GPG imza doğrulaması |
 | **paru** veya **yay** | İsteğe bağlı | AUR desteği |
 | **flatpak** | İsteğe bağlı | Flatpak desteği |
 | **snapd** (`snap`) | İsteğe bağlı | Snap desteği |
@@ -79,6 +81,8 @@ disabled = []            # örn. ["snap"]
 
 [appimage]
 directory = "~/Applications"
+verify = true            # GitHub SHA-256 özeti veya .sig/.asc imzası zorunlu
+backup = true            # eski sürümü <dosya>.bak olarak sakla
 
 [appimage.repos]
 # "AppImage adı" = "sahip/repo"
@@ -96,6 +100,8 @@ url = "https://archlinux.org/feeds/news/"
 | `aur_helper` | boş | Tercih edilen AUR yardımcısı (`paru` veya `yay`) |
 | `appimage.directory` | `~/Applications` | Taranacak AppImage dizini; `~` genişletilir |
 | `appimage.repos` | `{}` | AppImage adı ile GitHub `sahip/repo` eşlemesi; biçim doğrulanır |
+| `appimage.verify` | `true` | İndirme için GitHub SHA-256 özeti veya `.sig`/`.asc` imza doğrulaması; ikisi de yoksa hata verilir |
+| `appimage.backup` | `true` | Güncellemede eski dosyayı `<dosya>.bak` olarak sakla |
 | `news.enabled` | `true` | Güncelleme öncesi Arch Linux haber RSS denetimi |
 | `news.url` | `https://archlinux.org/feeds/news/` | RSS akışı adresi; yalnız `https://` kabul edilir |
 
@@ -124,7 +130,7 @@ url = "https://archlinux.org/feeds/news/"
 - Pacman paketleri birlikte seçilir çünkü Arch tam sistem yükseltmesi gerektirir; seçimi değiştirmek tüm Pacman paketlerini etkiler.
 - Komutlar kaynak sırasıyla çalıştırılır ve ilk başarısız komutta durur.
 - Çalıştırma sırasında arayüz askıya alınır; terminal çıktısı ve parola istemleri normal terminalde görünür. Enter'a bastıktan sonra arayüz yeniden taranır.
-- AppImage sağlayıcısı son beş GitHub yayını arasından `.AppImage` içeren en yeni kararlı yayını seçer; uygun yayın yoksa güncelleme listelemez.
+- AppImage sağlayıcısı son beş GitHub yayını arasından `.AppImage` içeren en yeni kararlı yayını seçer; uygun yayın yoksa güncelleme listelemez. Güncellemede indirilen dosya GitHub SHA-256 özeti ve varsa `.sig`/`.asc` GPG imzasıyla doğrulanır; eski dosya `<dosya>.bak` olarak yedeklenir.
 - Haber denetimi tamamlanmadan güncelleme önizlemesi açılmaz. `news.enabled = false` ise denetim "Kapalı" olarak atlanır.
 
 ### Sistem Bakımı Ekranı
@@ -169,6 +175,17 @@ Sağlayıcı, yapılandırılan AppImage dizinindeki normal dosyaları tarar. De
 Sürüm önce dosya adından okunur. Dosya adı sürümsüzse SquashFS içindeki `X-AppImage-Version` alanı için `unsquashfs` kullanılır. AppImage dosyası çalıştırılmaz; GitHub sorguları ve indirme için `curl` gerekir.
 
 Yıldız sayısı bir deponun resmî olduğunu kanıtlamaz. Otomatik bulunan eşlemeleri güncelleme öncesinde kontrol edin. GitHub dışında barındırılan zsync adreslerinden GitHub deposu çıkarılamaz. Sayısal sürüm veya uygun GitHub Release dosyası bulunamazsa sağlayıcı hata bildirir.
+
+### AppImage Doğrulama ve Yedekleme
+
+`appimage.verify = true` (varsayılan) iken her AppImage güncellemesi için yayında doğrulama bilgisi aranır:
+
+- GitHub Releases API'sinin asset `digest` alanındaki `sha256:<64 onaltılık>` özeti,
+- AppImage dosyasıyla aynı adı taşıyan `.sig` veya `.asc` ayrık imza dosyası (`https://github.com/` adresli).
+
+İkisinden biri yoksa güncelleme reddedilir; `appimage.verify = false` yapılarak bu zorunluluk kapatılabilir (önerilmez). Biçimi bozuk özet veya desteklenmeyen özet algoritması da hatadır. Kurulum betiği önce indirilen dosyanın SHA-256 özetini `sha256sum` ile, ardından varsa `.sig`/`.asc` dosyasını `gpg --batch --quiet --verify` ile doğrular. GPG doğrulaması için geliştiricinin açık anahtarının kullanıcının GPG anahtar halkasında bulunması gerekir; `gpg` yoksa veya doğrulama başarısızsa güncelleme durur ve mevcut dosya değişmez.
+
+`appimage.backup = true` (varsayılan) iken doğrulama başarılı olduktan sonra eski dosya değiştirilmeden önce `<dosya>.bak` yoluna taşınır. Aynı adlı güncellemede yeni dosya atomik olarak hedefe taşınır ve taşıma başarısız olursa yedek geri yüklenir; dosya adı değişen güncellemede eski dosya yine `.bak` olarak korunur ve yeni adla kurulur. Yedek yolu sembolik bağ veya dizin ise işlem reddedilir; önceki `.bak` dosyası yeni yedekle değiştirilir. `appimage.backup = false` iken eski dosya yedeklenmez. Geçici indirme ve imza dosyaları hata durumunda temizlenir.
 
 ### Arch Linux Haber Denetimi
 
@@ -273,15 +290,15 @@ arch-helper/
 - **Haber akışı güvenliği:** `news.url` yalnız `https://` kabul eder. RSS akışı kabuksuz `curl` ile (`--fail --location --max-time`, URL'den önce `--`) indirilir; başlık ve özetteki HTML etiketleri kaldırılır, denetim karakterleri temizlenir, öğe ve metin uzunlukları sınırlanır. Kritik haberler güncelleme onayından önce gösterilir.
 - **Yetki seviyeleri:** `User` doğrudan çalışır; `ToolManaged` (AUR yardımcıları, Flatpak) yetkiyi kendi yönetir; `Root` eylemler TUI tarafından `sudo` ile çalıştırılır. AUR yardımcıları root olarak başlatılmaz.
 - **Kabuk güvenliği:** Komutlar `sh -c` olmadan program ve argüman dizisiyle çalıştırılır. Tek shell kullanımı AppImage için sabit kurulum betiğidir; dış argümanlar konumsal verilir.
-- **Girdi doğrulama:** Paket adları, systemd birimleri, GitHub depoları (`sahip/repo`) ve indirme adresleri (`https://github.com/`) doğrulanır. `-` ile başlayan kimlikler elenir.
-- **Dosya güvenliği:** AppImage taranırken çalıştırılmaz; ELF/SquashFS okumaları sınır ve checked aritmetik kontrolleriyle yapılır. Kurulumda geçici dosya `create_new` ile oluşturulur, symlink/çakışma reddedilir ve eski dosya hata halinde korunur.
+- **Girdi doğrulama:** Paket adları, systemd birimleri, GitHub depoları (`sahip/repo`), indirme ve imza adresleri (`https://github.com/`) ve SHA-256 özetleri (64 onaltılık karakter) doğrulanır. `-` ile başlayan kimlikler elenir.
+- **Dosya güvenliği:** AppImage taranırken çalıştırılmaz; ELF/SquashFS okumaları sınır ve checked aritmetik kontrolleriyle yapılır. Kurulumda geçici dosyalar hedef dizinde `mktemp` ile oluşturulur, symlink/çakışma ve güvensiz yedek yolu reddedilir; indirilen dosya SHA-256 özeti ve/veya GPG imzasıyla doğrulanır, eski dosya `.bak` olarak yedeklenir ve hata halinde korunur.
 - **Rust güvenliği:** Çalışma alanında `unsafe_code = "forbid"`, Clippy'de `unwrap_used = "deny"` ve `expect_used = "deny"` tanımlıdır. `clippy.toml` yalnız testlerde `unwrap`/`expect` istisnası verir.
 
 ---
 
 ## Test Altyapısı
 
-Birim testleri modüllerin içinde `#[cfg(test)] mod tests` bloklarında yer alır. Testler gerçek paket yöneticisi veya ağ erişimi gerektirmez; geçici dizinler, sahte sağlayıcılar, sanal Tokio zamanı (`start_paused = true`) ve sahte `curl` betikleri kullanır.
+Birim testleri modüllerin içinde `#[cfg(test)] mod tests` bloklarında yer alır. Testler gerçek paket yöneticisi veya ağ erişimi gerektirmez; geçici dizinler, sahte sağlayıcılar, sanal Tokio zamanı (`start_paused = true`) ve sahte `curl`/`gpg` betikleri kullanır.
 
 ### Çalıştırma
 
@@ -291,7 +308,7 @@ cargo check --workspace
 cargo clippy --workspace
 ```
 
-`cargo test --workspace` toplam **54 birim testi** çalıştırır: **49** `arch-helper-core`, **5** `arch-helper-tui`, **0** `arch-helper-gui`.
+`cargo test --workspace` toplam **56 birim testi** çalıştırır: **51** `arch-helper-core`, **5** `arch-helper-tui`, **0** `arch-helper-gui`.
 
 ### Test Kapsamı
 
@@ -307,7 +324,7 @@ cargo clippy --workspace
 | `core::providers::aur` | 3 | Yardımcı çıktısı ayrıştırma, sessiz çıkış 1 = güncel, stderr hatalı çıkış |
 | `core::providers::flatpak` | 3 | Uzak/kurulu sürüm birleştirme ve tekilleştirme, boş çıktı, bozuk çıktı hatası |
 | `core::providers::snap` | 2 | Güncelleme tablosu ayrıştırma, güncel mesajı/boş çıktı |
-| `core::providers::appimage` | 8 | Kararlı yayın seçimi, depo seçimi/önceliği, sürüm/varyant karşılaştırma, asset doğrulama, indirme komutu, kurulum betiği |
+| `core::providers::appimage` | 10 | Kararlı yayın seçimi, depo seçimi/önceliği, sürüm/varyant karşılaştırma, asset ve imza/özet doğrulama seçimi, indirme komutu, kurulum betiği, yedekleme |
 | `core::providers::appimage::discovery` | 5 | ELF64 `.upd_info` okuma, önbellek turu, güncelleme bilgisi ayrıştırma, `.desktop` anahtarları, geçersiz ELF/SquashFS başlıkları |
 | `tui::state` + `tui::maintenance` | 5 | Akışlı sonuçlarda odak/seçim, filtre döngüsü, plan bekleme/`sudo` önizlemesi, bakım odağı/eylem döngüsü, haber taraması bekleme/kritik haber listesi |
 | `gui` | 0 | Henüz yer tutucu |
@@ -324,11 +341,11 @@ cargo clippy --workspace
 - [x] Etkileşimli Ratatui TUI: güncelleme listesi, seçim, filtre, komut önizleme/onay ve sıralı çalıştırma
 - [x] Sistem bakımı: yetim paketler, paket önbelleği, başarısız birimler, `.pacnew`/`.pacsave` farkları
 - [x] Güncelleme öncesi kritik Arch Linux haberleri RSS kontrolü
+- [x] AppImage indirmeleri için imza doğrulama ve eski sürüm yedekleme
 - [x] Paylaşılan ayrıştırıcılar, AppImage keşfi, komut çalıştırıcı ve TUI durumu için birim testleri
 
 ### Faz 1: Güvenlik ve Doğrulama
 
-- [ ] AppImage indirmeleri için imza doğrulama ve eski sürüm yedekleme
 - [ ] AUR güncellemelerinde değişen betik dosyaları için fark görüntüleme
 
 ### Faz 2: İleri Düzey Sistem Bakımı

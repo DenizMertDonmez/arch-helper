@@ -5,6 +5,8 @@ disabled = []            # ör. ["snap"]
 
 [appimage]
 directory = "~/Applications"
+verify = true            # GitHub SHA-256 özeti veya .sig/.asc imzası zorunlu
+backup = true            # eski sürümü <dosya>.bak olarak sakla
 
 [appimage.repos]
 # "AppImage adı" = "sahip/repo"

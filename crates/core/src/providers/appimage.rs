@@ -18,7 +18,26 @@ use crate::{
 pub struct AppImageProvider {
     config: AppImageConfig,
     // Yalnızca son başarılı denetimde bulunan indirme adresleri kullanılır.
-    downloads: Mutex<HashMap<String, (String, String, String, String)>>,
+    downloads: Mutex<HashMap<String, DownloadInfo>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DownloadInfo {
+    version: String,
+    url: String,
+    asset_name: String,
+    repo: String,
+    signature_url: Option<String>,
+    sha256: Option<String>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct SelectedAsset {
+    version: String,
+    url: String,
+    name: String,
+    signature_url: Option<String>,
+    sha256: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -58,6 +77,8 @@ fn newest_appimage_release(releases: Vec<ListedRelease>) -> Option<Release> {
 struct Asset {
     name: String,
     browser_download_url: String,
+    #[serde(default)]
+    digest: Option<String>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -351,11 +372,87 @@ fn io_error(path: &Path, source: std::io::Error) -> CoreError {
     }
 }
 
-fn select_asset<'a>(
+fn signature_asset<'a>(release: &'a Release, asset_name: &str) -> Option<&'a Asset> {
+    let sig_name = format!("{asset_name}.sig");
+    let asc_name = format!("{asset_name}.asc");
+    release.assets.iter().find(|candidate| {
+        (candidate.name.eq_ignore_ascii_case(&sig_name)
+            || candidate.name.eq_ignore_ascii_case(&asc_name))
+            && candidate
+                .browser_download_url
+                .starts_with("https://github.com/")
+    })
+}
+
+fn sha256_digest(asset: &Asset) -> Result<Option<String>, CoreError> {
+    let Some(digest) = asset.digest.as_deref() else {
+        return Ok(None);
+    };
+    let Some(hex) = digest.strip_prefix("sha256:") else {
+        return Err(CoreError::Parse {
+            provider: "appimage",
+            message: format!("{}: desteklenmeyen özet biçimi: {digest}", asset.name),
+        });
+    };
+    let hex = hex.to_ascii_lowercase();
+    if hex.len() != 64 || !hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err(CoreError::Parse {
+            provider: "appimage",
+            message: format!("{}: geçersiz SHA-256 özeti", asset.name),
+        });
+    }
+    Ok(Some(hex))
+}
+
+fn selected_asset(
+    release: &Release,
+    version: &VersionedName,
+    asset: &Asset,
+    verify: bool,
+) -> Result<SelectedAsset, CoreError> {
+    let (signature_url, sha256) = if verify {
+        let signature_url = signature_asset(release, &asset.name)
+            .map(|signature| signature.browser_download_url.clone());
+        let sha256 = sha256_digest(asset)?;
+        if signature_url.is_none() && sha256.is_none() {
+            return Err(CoreError::Parse {
+                provider: "appimage",
+                message: format!(
+                    "{}: doğrulanabilir imza (.sig/.asc) veya SHA-256 özeti bulunamadı; \
+                     appimage.verify = false yapılandırılabilir",
+                    asset.name
+                ),
+            });
+        }
+        (signature_url, sha256)
+    } else {
+        (None, None)
+    };
+    Ok(SelectedAsset {
+        version: version.text.clone(),
+        url: asset.browser_download_url.clone(),
+        name: asset.name.clone(),
+        signature_url,
+        sha256,
+    })
+}
+
+fn valid_asset(asset: &Asset) -> bool {
+    asset
+        .browser_download_url
+        .starts_with("https://github.com/")
+        && Path::new(&asset.name)
+            .file_name()
+            .and_then(|name| name.to_str())
+            == Some(asset.name.as_str())
+}
+
+fn select_asset(
     local: &VersionedName,
-    release: &'a Release,
+    release: &Release,
     metadata_filename: Option<&str>,
-) -> Result<Option<(String, &'a str, &'a str)>, CoreError> {
+    verify: bool,
+) -> Result<Option<SelectedAsset>, CoreError> {
     let mut matches = release.assets.iter().filter_map(|asset| {
         let version = VersionedName::parse(&asset.name)?;
         local
@@ -370,17 +467,12 @@ fn select_asset<'a>(
                 .iter()
                 .filter(|asset| asset.name.eq_ignore_ascii_case(filename));
             if let (Some(asset), Some(tag)) = (same_name.next(), release.tag_name.as_deref()) {
-                if same_name.next().is_none()
-                    && asset
-                        .browser_download_url
-                        .starts_with("https://github.com/")
-                {
+                if same_name.next().is_none() && valid_asset(asset) {
                     if let Some(version) = metadata_version("App.AppImage", tag) {
-                        return Ok(version.newer_than(local).then_some((
-                            version.text,
-                            asset.browser_download_url.as_str(),
-                            asset.name.as_str(),
-                        )));
+                        if !version.newer_than(local) {
+                            return Ok(None);
+                        }
+                        return selected_asset(release, &version, asset, verify).map(Some);
                     }
                 }
             }
@@ -390,40 +482,33 @@ fn select_asset<'a>(
             message: format!("{} sürümüne uygun AppImage dosyası bulunamadı", local.text),
         });
     };
-    if matches.next().is_some()
-        || !asset
-            .browser_download_url
-            .starts_with("https://github.com/")
-        || Path::new(&asset.name)
-            .file_name()
-            .and_then(|name| name.to_str())
-            != Some(asset.name.as_str())
-    {
+    if matches.next().is_some() || !valid_asset(asset) {
         return Err(CoreError::Parse {
             provider: "appimage",
             message: "AppImage indirme dosyası belirsiz veya adresi boş".into(),
         });
     }
-    Ok(version.newer_than(local).then_some({
-        (
-            version.text,
-            asset.browser_download_url.as_str(),
-            asset.name.as_str(),
-        )
-    }))
+    if !version.newer_than(local) {
+        return Ok(None);
+    }
+    selected_asset(release, &version, asset, verify).map(Some)
 }
 
 // Argümanlar kabuk koduna eklenmez. Geçici dosya hedefle aynı dizinde oluşturulur.
 const INSTALL: &str = r#"
 set -eu
 tmp=
-trap '[ -z "$tmp" ] || rm -f -- "$tmp"' EXIT
+sig=
+trap '[ -z "$tmp" ] || rm -f -- "$tmp"; [ -z "$sig" ] || rm -f -- "$sig"' EXIT
 trap 'exit 1' HUP INT TERM
 while [ "$#" -gt 0 ]; do
     target=$1
     url=$2
     name=$3
-    shift 3
+    sig_url=$4
+    sha256=$5
+    backup=$6
+    shift 6
     dest=${target%/*}/$name
     [ -f "$target" ] && [ ! -L "$target" ] || exit 1
     if [ "$dest" != "$target" ]; then
@@ -432,15 +517,64 @@ while [ "$#" -gt 0 ]; do
     tmp=$(mktemp -- "${target}.XXXXXX")
     curl --fail --silent --show-error --location --output "$tmp" -- "$url"
     [ -s "$tmp" ] || exit 1
-    chmod --reference="$target" -- "$tmp"
-    if [ "$dest" = "$target" ]; then
-        mv -fT -- "$tmp" "$target"
-    else
-        ln -- "$tmp" "$dest"
-        rm -f -- "$tmp"
-        rm -- "$target"
+    if [ -n "$sha256" ]; then
+        actual=$(sha256sum -- "$tmp") || exit 1
+        [ "${actual%% *}" = "$sha256" ] || {
+            echo "AppImage SHA-256 özeti eşleşmiyor" >&2
+            exit 1
+        }
     fi
-    tmp=
+    if [ -n "$sig_url" ]; then
+        command -v gpg >/dev/null 2>&1 || {
+            echo "gpg bulunamadı; AppImage imzası doğrulanamadı" >&2
+            exit 1
+        }
+        sig=$(mktemp -- "${target}.sig.XXXXXX")
+        curl --fail --silent --show-error --location --output "$sig" -- "$sig_url"
+        [ -s "$sig" ] || exit 1
+        gpg --batch --quiet --verify "$sig" "$tmp" || {
+            echo "AppImage imzası doğrulanamadı" >&2
+            exit 1
+        }
+        rm -f -- "$sig"
+        sig=
+    fi
+    chmod --reference="$target" -- "$tmp"
+    backup_path=
+    if [ "$backup" = 1 ]; then
+        backup_path="${target}.bak"
+        if [ -L "$backup_path" ] || [ -d "$backup_path" ]; then
+            echo "Yedek yolu güvenli değil: $backup_path" >&2
+            exit 1
+        fi
+    fi
+    if [ "$dest" = "$target" ]; then
+        if [ "$backup" = 1 ]; then
+            mv -fT -- "$target" "$backup_path"
+            if ! mv -fT -- "$tmp" "$target"; then
+                mv -fT -- "$backup_path" "$target" || true
+                exit 1
+            fi
+        else
+            mv -fT -- "$tmp" "$target"
+        fi
+        tmp=
+    else
+        if [ "$backup" = 1 ]; then
+            mv -fT -- "$target" "$backup_path"
+            if ! ln -- "$tmp" "$dest"; then
+                mv -fT -- "$backup_path" "$target" || true
+                exit 1
+            fi
+        else
+            ln -- "$tmp" "$dest"
+        fi
+        rm -f -- "$tmp"
+        tmp=
+        if [ "$backup" != 1 ]; then
+            rm -- "$target"
+        fi
+    fi
 done
 "#;
 
@@ -570,17 +704,23 @@ impl PackageProvider for AppImageProvider {
             let Some(release) = release.as_ref() else {
                 continue;
             };
-            if let Some((new_version, url, asset_name)) =
-                select_asset(&local, release, needs_metadata.then_some(name.as_str()))?
-            {
+            if let Some(selected) = select_asset(
+                &local,
+                release,
+                needs_metadata.then_some(name.as_str()),
+                self.config.verify,
+            )? {
+                let new_version = selected.version.clone();
                 downloads.insert(
                     id.clone(),
-                    (
-                        new_version.clone(),
-                        url.to_owned(),
-                        asset_name.to_owned(),
-                        repo.clone(),
-                    ),
+                    DownloadInfo {
+                        version: selected.version,
+                        url: selected.url,
+                        asset_name: selected.name,
+                        repo: repo.clone(),
+                        signature_url: selected.signature_url,
+                        sha256: selected.sha256,
+                    },
                 );
                 items.push(UpdateItem {
                     name,
@@ -608,7 +748,7 @@ impl PackageProvider for AppImageProvider {
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .get(&item.id)
-            .map(|(_, _, _, repo)| repo.clone())
+            .map(|download| download.repo.clone())
     }
 
     fn build_update_command(&self, items: &[UpdateItem]) -> CommandSpec {
@@ -618,20 +758,24 @@ impl PackageProvider for AppImageProvider {
             .unwrap_or_else(|error| error.into_inner());
         let mut args = Vec::new();
         let mut seen = std::collections::HashSet::new();
+        let backup = if self.config.backup { "1" } else { "0" };
         for item in items
             .iter()
             .filter(|item| item.source == PackageSource::AppImage)
         {
-            let Some((version, url, name, _)) = downloads.get(&item.id) else {
+            let Some(download) = downloads.get(&item.id) else {
                 return CommandSpec::noop();
             };
-            if item.new_version.as_ref() != Some(version) {
+            if item.new_version.as_ref() != Some(&download.version) {
                 return CommandSpec::noop();
             }
             if seen.insert(item.id.clone()) {
                 args.push(item.id.clone());
-                args.push(url.clone());
-                args.push(name.clone());
+                args.push(download.url.clone());
+                args.push(download.asset_name.clone());
+                args.push(download.signature_url.clone().unwrap_or_default());
+                args.push(download.sha256.clone().unwrap_or_default());
+                args.push(backup.to_owned());
             }
         }
         if args.is_empty() {
@@ -678,6 +822,7 @@ mod tests {
                 name: name.to_owned(),
                 browser_download_url:
                     "https://github.com/example/app/releases/download/v2/App.AppImage".into(),
+                digest: Some(format!("sha256:{}", "a".repeat(64))),
             }],
         }
     }
@@ -734,8 +879,11 @@ mod tests {
         })?;
         let mut remote = release("App.AppImage");
         remote.tag_name = Some("v1.3.0".into());
-        let selected = select_asset(&local, &remote, Some("App.AppImage"))?;
-        assert!(matches!(selected, Some((ref version, _, _)) if version == "1.3.0"));
+        let selected = select_asset(&local, &remote, Some("App.AppImage"), true)?;
+        assert!(matches!(
+            selected,
+            Some(ref selected) if selected.version == "1.3.0" && selected.sha256.is_some()
+        ));
         assert!(metadata_version("App.AppImage", "unknown").is_none());
         Ok(())
     }
@@ -759,12 +907,15 @@ mod tests {
                 message: "sürüm".into(),
             })?;
         let release = release("App-v1.10.0-x86_64.AppImage");
-        let selected = select_asset(&local, &release, None)?;
-        assert!(matches!(selected, Some((ref version, _, _)) if version == "1.10.0"));
+        let selected = select_asset(&local, &release, None, true)?;
+        assert!(matches!(
+            selected,
+            Some(ref selected) if selected.version == "1.10.0"
+        ));
         let other_arch = super::tests::release("App-v1.10.0-aarch64.AppImage");
-        assert!(select_asset(&local, &other_arch, None).is_err());
+        assert!(select_asset(&local, &other_arch, None, true).is_err());
         let older = super::tests::release("App-v1.8.0-x86_64.AppImage");
-        assert!(select_asset(&local, &older, None)?.is_none());
+        assert!(select_asset(&local, &older, None, true)?.is_none());
         Ok(())
     }
 
@@ -778,16 +929,56 @@ mod tests {
         remote.assets.push(Asset {
             name: "App-3.0.AppImage".into(),
             browser_download_url: "https://github.com/example/app".into(),
+            digest: None,
         });
-        assert!(select_asset(&local, &remote, None).is_err());
+        assert!(select_asset(&local, &remote, None, true).is_err());
         assert!(VersionedName::parse("App.AppImage").is_none());
         assert!(VersionedName::parse("App-1..2.AppImage").is_none());
         Ok(())
     }
 
     #[test]
+    fn requires_signature_or_digest_and_detects_signature_asset() -> Result<(), CoreError> {
+        let local = VersionedName::parse("App-1.0.AppImage").ok_or_else(|| CoreError::Parse {
+            provider: "test",
+            message: "sürüm".into(),
+        })?;
+        let mut remote = release("App-2.0.AppImage");
+        let digest = "a".repeat(64);
+        let selected = select_asset(&local, &remote, None, true)?;
+        assert!(matches!(
+            selected,
+            Some(ref selected) if selected.sha256.as_deref() == Some(digest.as_str())
+        ));
+        remote.assets[0].digest = None;
+        remote.assets.push(Asset {
+            name: "App-2.0.AppImage.sig".into(),
+            browser_download_url:
+                "https://github.com/example/app/releases/download/v2/App-2.0.AppImage.sig".into(),
+            digest: None,
+        });
+        let selected = select_asset(&local, &remote, None, true)?;
+        assert!(matches!(
+            selected,
+            Some(ref selected) if selected.signature_url.is_some() && selected.sha256.is_none()
+        ));
+        remote.assets.pop();
+        assert!(select_asset(&local, &remote, None, true).is_err());
+        let unverified = select_asset(&local, &remote, None, false)?;
+        assert!(matches!(
+            unverified,
+            Some(ref selected)
+                if selected.signature_url.is_none() && selected.sha256.is_none()
+        ));
+        remote.assets[0].digest = Some("md5:abc".into());
+        assert!(select_asset(&local, &remote, None, true).is_err());
+        assert!(select_asset(&local, &remote, None, false)?.is_some());
+        Ok(())
+    }
+
+    #[test]
     fn command_requires_a_matching_checked_item() {
-        let provider = AppImageProvider::new(AppImageConfig::default());
+        let mut provider = AppImageProvider::new(AppImageConfig::default());
         let item = UpdateItem {
             name: "App".into(),
             id: "/tmp/App-1.0.AppImage".into(),
@@ -798,55 +989,156 @@ mod tests {
         assert!(provider
             .build_update_command(std::slice::from_ref(&item))
             .is_noop());
+        let digest = "a".repeat(64);
         provider
             .downloads
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert(
                 item.id.clone(),
-                (
-                    "2.0".into(),
-                    "https://github.com/example/app".into(),
-                    "App-2.0.AppImage".into(),
-                    "example/app".into(),
-                ),
+                DownloadInfo {
+                    version: "2.0".into(),
+                    url: "https://github.com/example/app".into(),
+                    asset_name: "App-2.0.AppImage".into(),
+                    repo: "example/app".into(),
+                    signature_url: Some("https://github.com/example/app.sig".into()),
+                    sha256: Some(digest.clone()),
+                },
             );
         let command = provider.build_update_command(std::slice::from_ref(&item));
         assert_eq!(command.program, "sh");
         assert_eq!(command.privilege, PrivilegeLevel::User);
-        assert_eq!(command.args.len(), 6);
+        assert_eq!(command.args.len(), 9);
+        assert_eq!(
+            command.args.get(6).map(String::as_str),
+            Some("https://github.com/example/app.sig")
+        );
+        assert_eq!(
+            command.args.get(7).map(String::as_str),
+            Some(digest.as_str())
+        );
+        assert_eq!(command.args.get(8).map(String::as_str), Some("1"));
+        provider.config.backup = false;
+        let command = provider.build_update_command(std::slice::from_ref(&item));
+        assert_eq!(command.args.get(8).map(String::as_str), Some("0"));
         let mut stale = item;
         stale.new_version = Some("3.0".into());
         assert!(provider.build_update_command(&[stale]).is_noop());
     }
+
+    fn write_executable(path: &Path, body: &str) -> std::io::Result<()> {
+        std::fs::write(path, body)?;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))
+    }
+
+    fn run_install(dir: &Path, args: &[&str]) -> std::io::Result<std::process::ExitStatus> {
+        std::process::Command::new("sh")
+            .env("PATH", format!("{}:/usr/bin:/bin", dir.display()))
+            .args(["-c", INSTALL, "test"])
+            .args(args)
+            .status()
+    }
+
+    const FAKE_CURL: &str = r#"#!/bin/sh
+out=
+url=
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --output) out=$2; shift 2; continue ;;
+        --) shift; continue ;;
+    esac
+    url=$1
+    shift
+done
+[ -n "$out" ] || exit 1
+case "$url" in
+    *.sig) printf sig > "$out" ;;
+    *) printf new > "$out" ;;
+esac
+"#;
 
     #[test]
     fn install_preserves_old_file_on_failure_and_renames_on_success() -> std::io::Result<()> {
         let dir = TestDir::new()?;
         let old = dir.0.join("App 1.0.AppImage");
         let new = dir.0.join("App 2.0.AppImage");
+        let backup = dir.0.join("App 1.0.AppImage.bak");
         let curl = dir.0.join("curl");
+        let old_arg = old.to_str().unwrap_or_default();
+        let name = "App 2.0.AppImage";
+        let url = "https://github.com/example/app";
+        let new_sha = "11507a0e2f5e69d5dfa40a62a1bd7b6ee57e6bcd85c67c9b8431b36fff21c437";
+        let bad_sha = "0".repeat(64);
         std::fs::write(&old, b"old")?;
         std::fs::set_permissions(&old, std::fs::Permissions::from_mode(0o755))?;
-        std::fs::write(&curl, b"#!/bin/sh\nexit 1\n")?;
-        std::fs::set_permissions(&curl, std::fs::Permissions::from_mode(0o755))?;
-        let run = || {
-            std::process::Command::new("sh")
-                .env("PATH", format!("{}:/usr/bin:/bin", dir.0.display()))
-                .args(["-c", INSTALL, "test"])
-                .arg(&old)
-                .arg("https://github.com/example/app")
-                .arg("App 2.0.AppImage")
-                .status()
-        };
-        assert!(!run()?.success());
+        write_executable(&curl, "#!/bin/sh\nexit 1\n")?;
+        assert!(!run_install(&dir.0, &[old_arg, url, name, "", "", "1"])?.success());
         assert_eq!(std::fs::read(&old)?, b"old");
         assert!(!new.exists());
-        std::fs::write(&curl, b"#!/bin/sh\nwhile [ \"$#\" -gt 0 ]; do\n if [ \"$1\" = --output ]; then printf new > \"$2\"; exit 0; fi\n shift\ndone\nexit 1\n")?;
-        assert!(run()?.success());
+        assert!(!backup.exists());
+
+        write_executable(&curl, FAKE_CURL)?;
+        assert!(!run_install(&dir.0, &[old_arg, url, name, "", bad_sha.as_str(), "1"])?.success());
+        assert_eq!(std::fs::read(&old)?, b"old");
+        assert!(!new.exists());
+        assert!(!backup.exists());
+
+        assert!(run_install(&dir.0, &[old_arg, url, name, "", new_sha, "1"])?.success());
         assert!(!old.exists());
+        assert_eq!(std::fs::read(&backup)?, b"old");
+        assert_eq!(
+            std::fs::metadata(&backup)?.permissions().mode() & 0o777,
+            0o755
+        );
         assert_eq!(std::fs::read(&new)?, b"new");
         assert_eq!(std::fs::metadata(&new)?.permissions().mode() & 0o777, 0o755);
+        Ok(())
+    }
+
+    #[test]
+    fn install_verifies_signature_and_backs_up_same_name() -> std::io::Result<()> {
+        let dir = TestDir::new()?;
+        let target = dir.0.join("App.AppImage");
+        let backup = dir.0.join("App.AppImage.bak");
+        let curl = dir.0.join("curl");
+        let gpg = dir.0.join("gpg");
+        let target_arg = target.to_str().unwrap_or_default();
+        let url = "https://github.com/example/app";
+        let sig_url = "https://github.com/example/app.sig";
+        let name = "App.AppImage";
+        std::fs::write(&target, b"old")?;
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755))?;
+        write_executable(&curl, FAKE_CURL)?;
+        write_executable(&gpg, "#!/bin/sh\nexit 1\n")?;
+
+        assert!(!run_install(&dir.0, &[target_arg, url, name, sig_url, "", "1"])?.success());
+        assert_eq!(std::fs::read(&target)?, b"old");
+        assert!(!backup.exists());
+        let entries = std::fs::read_dir(&dir.0)?.count();
+        assert_eq!(entries, 3);
+
+        write_executable(&gpg, "#!/bin/sh\nexit 0\n")?;
+        assert!(run_install(&dir.0, &[target_arg, url, name, sig_url, "", "1"])?.success());
+        assert_eq!(std::fs::read(&target)?, b"new");
+        assert_eq!(std::fs::read(&backup)?, b"old");
+        assert_eq!(
+            std::fs::metadata(&target)?.permissions().mode() & 0o777,
+            0o755
+        );
+
+        let outside = dir.0.join("outside");
+        std::fs::write(&outside, b"safe")?;
+        std::fs::remove_file(&backup)?;
+        std::os::unix::fs::symlink(&outside, &backup)?;
+        assert!(!run_install(&dir.0, &[target_arg, url, name, "", "", "1"])?.success());
+        assert_eq!(std::fs::read(&target)?, b"new");
+        assert_eq!(std::fs::read(&outside)?, b"safe");
+        assert!(std::fs::symlink_metadata(&backup)?.file_type().is_symlink());
+
+        std::fs::remove_file(&backup)?;
+        assert!(run_install(&dir.0, &[target_arg, url, name, "", "", "0"])?.success());
+        assert!(!backup.exists());
+        assert_eq!(std::fs::read(&target)?, b"new");
         Ok(())
     }
 }
