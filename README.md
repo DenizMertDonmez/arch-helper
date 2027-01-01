@@ -15,6 +15,7 @@
 - **AppImage otomatik keşfi ve doğrulama:** Dosyalar çalıştırılmadan ELF/SquashFS bilgileri okunur, GitHub depoları ve kararlı sürümler denetlenir; indirilen dosya GitHub SHA-256 özeti veya `.sig`/`.asc` GPG imzasıyla doğrulanır ve eski sürüm `.bak` olarak saklanır.
 - **Sistem bakımı:** Yetim paketler, paket önbelleği, başarısız systemd birimleri ve `.pacnew`/`.pacsave` dosyaları tek ekrandan incelenir.
 - **Kritik haber denetimi:** Güncelleme öncesi Arch Linux RSS haber akışı (`archlinux.org/feeds/news/`) okunur; kritik görülen haberler onay ekranında uyarı olarak gösterilir.
+- **AUR betik farkı:** AUR güncellemelerinde son commit'te değişen `PKGBUILD`, `.install`, betik ve yama dosyalarının farkı güncelleme öncesinde görüntülenebilir.
 
 ---
 
@@ -47,6 +48,7 @@ Ortak davranışlar:
 | **squashfs-tools** | AppImage metadata için gerekli | Sürümsüz adlarda `unsquashfs -cat` ile `.desktop` okuma |
 | **coreutils** | Zorunlu | AppImage SHA-256 doğrulaması için `sha256sum` |
 | **gpg** (`gnupg`) | İmzalı AppImage için gerekli | `.sig`/`.asc` GPG imza doğrulaması |
+| **git** | AUR betik farkı için gerekli | AUR deposunun kısmi klonu ve `diff-tree` |
 | **paru** veya **yay** | İsteğe bağlı | AUR desteği |
 | **flatpak** | İsteğe bağlı | Flatpak desteği |
 | **snapd** (`snap`) | İsteğe bağlı | Snap desteği |
@@ -122,6 +124,7 @@ url = "https://archlinux.org/feeds/news/"
 | `r` | Yeniden tara |
 | `e` | Tarama hatalarını göster |
 | `h` | Arch Linux haberlerini göster |
+| `d` | Seçili AUR paketinin değişen betik dosyaları farkını göster |
 | `Enter` veya `u` | Güncelleme komutlarını önizle |
 | `y` / `Enter` | Önizlemeyi onayla ve çalıştır |
 | `n` / `Esc` | Önizlemeyi iptal et |
@@ -132,6 +135,7 @@ url = "https://archlinux.org/feeds/news/"
 - Çalıştırma sırasında arayüz askıya alınır; terminal çıktısı ve parola istemleri normal terminalde görünür. Enter'a bastıktan sonra arayüz yeniden taranır.
 - AppImage sağlayıcısı son beş GitHub yayını arasından `.AppImage` içeren en yeni kararlı yayını seçer; uygun yayın yoksa güncelleme listelemez. Güncellemede indirilen dosya GitHub SHA-256 özeti ve varsa `.sig`/`.asc` GPG imzasıyla doğrulanır; eski dosya `<dosya>.bak` olarak yedeklenir.
 - Haber denetimi tamamlanmadan güncelleme önizlemesi açılmaz. `news.enabled = false` ise denetim "Kapalı" olarak atlanır.
+- AUR güncellemelerinde `d` tuşu seçili paketin son commit'teki betik farkını gösterir. Fark penceresi açıkken `↑`/`↓` kaydırır, `Esc`/`q`/`Enter`/`d` kapatır.
 
 ### Sistem Bakımı Ekranı
 
@@ -196,6 +200,12 @@ Başlık veya özette aşağıdaki ifadelerden biri geçen haberler kritik olara
 `manual intervention`, `manual action`, `manual step`, `requires manual`, `require manual`, `must be updated`, `must be replaced`, `to be replaced`, `breaking`, `critical`, `data loss`, `unbootable`, `boot failure`, `fails to boot`, `remote code execution`, `security advisory`, `cve-`, `downgrade`, `incompatible`, `reinstall`, `migrat`, `keyring`, `urgent`.
 
 Bu liste sezgiseldir; hiçbir haberi kaçırmayacağı garanti edilmez. Güncelleme onay penceresinde kritik haberler başlık ve bağlantılarıyla uyarı olarak listelenir, `h` ile tüm son haberler kaydırılabilir pencerede okunabilir. Akış metnindeki HTML etiketleri kaldırılır, XML/HTML varlıkları çözülür, denetim karakterleri temizlenir ve metin uzunlukları sınırlanır.
+
+### AUR Betik Farkı
+
+AUR güncelleme önerisinde `d` tuşu, `https://aur.archlinux.org/<paket>.git` deposunu geçici bir dizine `git clone --depth 2 --single-branch --no-checkout` ile klonlar ve son commit'in betik dosyası değişikliklerini `git diff-tree --root -r -p` ile gösterir. `PKGBUILD` ile `.install`, `.sh`, `.bash`, `.zsh`, `.py`, `.pl`, `.rb`, `.patch` ve `.diff` uzantılı dosyalar gösterilir; `.SRCINFO` ve diğer dosyalar atlanır. Değişen betik dosyası yoksa pencere bunu bildirir.
+
+Fark en fazla 400 satır ve 40.000 karakter ile sınırlanır; denetim karakterleri ve sekmeler boşluğa çevrilir. Geçici dizin işlem bitince veya hata halinde silinir. `git` eksikse, paket adı geçersizse veya ağ hatası oluşursa fark penceresi hatayı gösterir; güncelleme listesi ve diğer işlemler etkilenmez.
 
 ---
 
@@ -270,7 +280,7 @@ arch-helper/
 
 | Modül | Sorumluluk |
 | :--- | :--- |
-| `provider.rs` | `PackageProvider` trait'i: `name`, `is_available`, `check_updates`, `build_update_command`, isteğe bağlı `item_origin` |
+| `provider.rs` | `PackageProvider` trait'i: `name`, `is_available`, `check_updates`, `build_update_command`, isteğe bağlı `item_origin` ve `preview_diff` |
 | `models.rs` | `PackageSource`, `UpdateItem`, `PrivilegeLevel` (`User`, `ToolManaged`, `Root`) ve `CommandSpec` |
 | `manager.rs` | `UpdateManager`: sağlayıcıları `JoinSet` ile paralel çalıştırır, sonuçları akış olarak bildirir, zaman aşımı ve hata yalıtımı sağlar |
 | `command.rs` | `CommandRunner`: kabuk kullanmadan doğrudan süreç başlatır; sabit locale, kapalı stdin, zaman aşımı ve `kill_on_drop(true)` uygular |
@@ -278,7 +288,7 @@ arch-helper/
 | `error.rs` | `thiserror` tabanlı `CoreError` hata türleri |
 | `maintenance.rs` | `MaintenanceManager`: dört bakım kategorisini paralel tarar, sonuçları akış olarak bildirir |
 | `news.rs` | `NewsChecker`: Arch Linux RSS akışını `curl` ile indirir, ayrıştırır ve kritik haberleri sezgisel olarak işaretler |
-| `providers/` | Pacman, AUR, Flatpak, Snap ve AppImage sağlayıcıları; AppImage için ELF/SquashFS keşfi (`discovery.rs`) |
+| `providers/` | Pacman, AUR (son commit betik farkı), Flatpak, Snap ve AppImage sağlayıcıları; AppImage için ELF/SquashFS keşfi (`discovery.rs`) |
 | `tui/` | Durum yönetimi, güncelleme/bakım/haber görünümleri, terminal oturumu ve komut yürütme |
 
 ---
@@ -288,6 +298,7 @@ arch-helper/
 - **Kısmi yükseltme yasağı:** Pacman için seçimden bağımsız olarak her zaman tam `pacman -Syu` komutu üretilir; TUI'de tüm Pacman paketleri birlikte seçilir.
 - **Açık kullanıcı onayı:** Taramalar salt okunurdur. Güncelleme ve bakım eylemleri önce komut önizlemesi gösterilir, yalnız `y`/`Enter` onayından sonra çalıştırılır.
 - **Haber akışı güvenliği:** `news.url` yalnız `https://` kabul eder. RSS akışı kabuksuz `curl` ile (`--fail --location --max-time`, URL'den önce `--`) indirilir; başlık ve özetteki HTML etiketleri kaldırılır, denetim karakterleri temizlenir, öğe ve metin uzunlukları sınırlanır. Kritik haberler güncelleme onayından önce gösterilir.
+- **AUR fark güvenliği:** Paket adı 128 karaktere kadar `[A-Za-z0-9@._+-]` ile doğrulanır ve alfanümerik olmayan karakterle başlayamaz. Depo sabit `https://aur.archlinux.org/<paket>.git` adresinden kabuksuz `git` ile kullanıcıya özel `0700` geçici dizine `--depth 2 --no-checkout` klonlanır; `--no-ext-diff --no-textconv --no-color` kullanıcı git ayarlarının harici komut çalıştırmasını engeller. Fark 400 satır/40.000 karakterle sınırlanır, denetim karakterleri temizlenir ve geçici dizin her durumda silinir.
 - **Yetki seviyeleri:** `User` doğrudan çalışır; `ToolManaged` (AUR yardımcıları, Flatpak) yetkiyi kendi yönetir; `Root` eylemler TUI tarafından `sudo` ile çalıştırılır. AUR yardımcıları root olarak başlatılmaz.
 - **Kabuk güvenliği:** Komutlar `sh -c` olmadan program ve argüman dizisiyle çalıştırılır. Tek shell kullanımı AppImage için sabit kurulum betiğidir; dış argümanlar konumsal verilir.
 - **Girdi doğrulama:** Paket adları, systemd birimleri, GitHub depoları (`sahip/repo`), indirme ve imza adresleri (`https://github.com/`) ve SHA-256 özetleri (64 onaltılık karakter) doğrulanır. `-` ile başlayan kimlikler elenir.
@@ -308,7 +319,7 @@ cargo check --workspace
 cargo clippy --workspace
 ```
 
-`cargo test --workspace` toplam **56 birim testi** çalıştırır: **51** `arch-helper-core`, **5** `arch-helper-tui`, **0** `arch-helper-gui`.
+`cargo test --workspace` toplam **59 birim testi** çalıştırır: **54** `arch-helper-core`, **5** `arch-helper-tui`, **0** `arch-helper-gui`.
 
 ### Test Kapsamı
 
@@ -321,7 +332,7 @@ cargo clippy --workspace
 | `core::news` | 6 | RSS/CDATA ve varlık çözümleme, HTML temizleme, kritik haber sezgiseli, bozuk akış hatası, denetim karakteri/uzunluk sınırları, öğe sayısı sınırı |
 | `core::providers` (ortak) | 6 | Ok satırı ayrıştırma, `[ignored]` atlama, bilinmeyen satır toleransı/hata, bozuk satır reddi, `ids_for` kaynak ve seçenek filtresi |
 | `core::providers::pacman` | 4 | Güncelleme ve `[ignored]` ayrıştırma, çıkış 2 = güncel, çıkış 1 = hata, bilinmeyen biçim hatası |
-| `core::providers::aur` | 3 | Yardımcı çıktısı ayrıştırma, sessiz çıkış 1 = güncel, stderr hatalı çıkış |
+| `core::providers::aur` | 6 | Yardımcı çıktısı ayrıştırma, sessiz çıkış 1 = güncel, stderr hatalı çıkış, paket adı doğrulama, betik farkı filtreleme/temizleme/kısaltma, geçersiz ad reddi |
 | `core::providers::flatpak` | 3 | Uzak/kurulu sürüm birleştirme ve tekilleştirme, boş çıktı, bozuk çıktı hatası |
 | `core::providers::snap` | 2 | Güncelleme tablosu ayrıştırma, güncel mesajı/boş çıktı |
 | `core::providers::appimage` | 10 | Kararlı yayın seçimi, depo seçimi/önceliği, sürüm/varyant karşılaştırma, asset ve imza/özet doğrulama seçimi, indirme komutu, kurulum betiği, yedekleme |
@@ -342,11 +353,8 @@ cargo clippy --workspace
 - [x] Sistem bakımı: yetim paketler, paket önbelleği, başarısız birimler, `.pacnew`/`.pacsave` farkları
 - [x] Güncelleme öncesi kritik Arch Linux haberleri RSS kontrolü
 - [x] AppImage indirmeleri için imza doğrulama ve eski sürüm yedekleme
+- [x] AUR güncellemelerinde değişen betik dosyaları için fark görüntüleme
 - [x] Paylaşılan ayrıştırıcılar, AppImage keşfi, komut çalıştırıcı ve TUI durumu için birim testleri
-
-### Faz 1: Güvenlik ve Doğrulama
-
-- [ ] AUR güncellemelerinde değişen betik dosyaları için fark görüntüleme
 
 ### Faz 2: İleri Düzey Sistem Bakımı
 

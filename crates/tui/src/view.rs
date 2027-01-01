@@ -5,7 +5,9 @@ use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap};
 use ratatui::Frame;
 
-use crate::state::{command_text, index, label, tag, App, NewsStatus, ScanStatus, SOURCES};
+use crate::state::{
+    command_text, index, label, tag, App, DiffState, NewsStatus, ScanStatus, SOURCES,
+};
 
 pub(crate) fn panel(title: &str) -> Block<'_> {
     Block::default().title(title).borders(Borders::ALL)
@@ -166,6 +168,9 @@ fn draw_updates(
                     .into(),
             );
         }
+        if item.source == arch_helper_core::PackageSource::Aur {
+            details.push("d: değişen betik dosyaları farkını göster".into());
+        }
     } else {
         details.push("Henüz görüntülenecek paket yok.".into());
         for source in SOURCES {
@@ -182,7 +187,7 @@ fn draw_updates(
     );
 
     let help = app.message.as_deref().unwrap_or(
-        "↑/↓ veya j/k gezin  Space seç  a tümü  Tab filtre\nr tara  h haberler  e hatalar  Enter/u güncelle  q çık",
+        "↑/↓ veya j/k gezin  Space seç  a tümü  Tab filtre\nr tara  h haberler  d fark  e hatalar  Enter/u güncelle  q çık",
     );
     frame.render_widget(
         Paragraph::new(help)
@@ -263,6 +268,34 @@ fn draw_updates(
                 .block(panel("Arch Linux haberleri · ↑/↓ kaydır · Esc kapat"))
                 .wrap(Wrap { trim: false })
                 .scroll((app.news_scroll, 0)),
+            popup,
+        );
+    }
+    if let Some(diff) = &app.diff {
+        let popup = centered(area, 90, 85);
+        frame.render_widget(Clear, popup);
+        let (title, text) = match diff {
+            DiffState::Loading => (
+                format!("AUR betik farkı · {}", app.diff_title),
+                "Değişen betik dosyaları getiriliyor...".to_owned(),
+            ),
+            DiffState::Ready(text) => (
+                format!(
+                    "AUR betik farkı · {} · ↑/↓ kaydır · Esc kapat",
+                    app.diff_title
+                ),
+                text.clone(),
+            ),
+            DiffState::Failed(error) => (
+                format!("AUR betik farkı · {} · Esc kapat", app.diff_title),
+                format!("Fark alınamadı: {error}"),
+            ),
+        };
+        frame.render_widget(
+            Paragraph::new(text)
+                .block(panel(&title))
+                .wrap(Wrap { trim: false })
+                .scroll((app.diff_scroll, 0)),
             popup,
         );
     }

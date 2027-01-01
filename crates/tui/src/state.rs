@@ -58,6 +58,12 @@ pub enum NewsStatus {
     Failed(String),
 }
 
+pub enum DiffState {
+    Loading,
+    Ready(String),
+    Failed(String),
+}
+
 pub struct PlannedCommand {
     pub source: PackageSource,
     pub spec: CommandSpec,
@@ -76,6 +82,9 @@ pub struct App {
     pub news: NewsStatus,
     pub news_open: bool,
     pub news_scroll: u16,
+    pub diff: Option<DiffState>,
+    pub diff_title: String,
+    pub diff_scroll: u16,
 }
 
 impl App {
@@ -102,6 +111,9 @@ impl App {
             news: NewsStatus::Disabled,
             news_open: false,
             news_scroll: 0,
+            diff: None,
+            diff_title: String::new(),
+            diff_scroll: 0,
         }
     }
 

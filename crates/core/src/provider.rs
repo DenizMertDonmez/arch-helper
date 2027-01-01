@@ -19,4 +19,9 @@ pub trait PackageProvider: Send + Sync {
     fn item_origin(&self, _item: &UpdateItem) -> Option<String> {
         None
     }
+
+    /// Güncelleme öncesi gösterilebilecek değişiklik farkı (varsa).
+    async fn preview_diff(&self, _item: &UpdateItem) -> Result<Option<String>, CoreError> {
+        Ok(None)
+    }
 }

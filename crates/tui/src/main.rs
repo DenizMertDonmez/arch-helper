@@ -10,8 +10,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use arch_helper_core::{
-    CommandSpec, Config, MaintenanceManager, MaintenanceReport, NewsChecker, ProviderReport,
-    UpdateManager,
+    CommandSpec, Config, MaintenanceManager, MaintenanceReport, NewsChecker, PackageProvider,
+    PackageSource, ProviderReport, UpdateItem, UpdateManager,
 };
 use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use ratatui::widgets::ListState;
@@ -19,7 +19,7 @@ use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
 use maintenance::{Maintenance, Tab};
-use state::{App, NewsStatus};
+use state::{tag, App, DiffState, NewsStatus};
 use terminal::{execute_commands, Session};
 
 struct Scan {
@@ -189,6 +189,64 @@ fn start_news(config: &Config, app: &mut App) -> Option<NewsScan> {
     }
 }
 
+struct DiffTask {
+    result: mpsc::UnboundedReceiver<Result<Option<String>, String>>,
+    task: JoinHandle<()>,
+    finished: bool,
+}
+
+impl DiffTask {
+    fn start(provider: Arc<dyn PackageProvider>, item: UpdateItem) -> Self {
+        let (sender, result) = mpsc::unbounded_channel();
+        let task = tokio::spawn(async move {
+            let diff = provider
+                .preview_diff(&item)
+                .await
+                .map_err(|error| error.to_string());
+            let _ = sender.send(diff);
+        });
+        Self {
+            result,
+            task,
+            finished: false,
+        }
+    }
+
+    fn update(&mut self, app: &mut App) -> bool {
+        let mut changed = false;
+        while let Ok(result) = self.result.try_recv() {
+            apply_diff_result(app, result);
+            changed = true;
+        }
+        if !self.finished && self.task.is_finished() {
+            while let Ok(result) = self.result.try_recv() {
+                apply_diff_result(app, result);
+                changed = true;
+            }
+            self.finished = true;
+            if matches!(app.diff, Some(DiffState::Loading)) {
+                app.diff = Some(DiffState::Failed("Fark görevi sonlandı".into()));
+                changed = true;
+            }
+        }
+        changed
+    }
+}
+
+impl Drop for DiffTask {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+fn apply_diff_result(app: &mut App, result: Result<Option<String>, String>) {
+    app.diff = Some(match result {
+        Ok(Some(text)) => DiffState::Ready(text),
+        Ok(None) => DiffState::Ready("Bu kaynak için betik farkı yok.".into()),
+        Err(error) => DiffState::Failed(error),
+    });
+}
+
 fn run_interactive<'a>(
     session: &mut Session,
     commands: impl IntoIterator<Item = &'a CommandSpec>,
@@ -224,6 +282,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let mut list = ListState::default();
     let mut maintenance = Maintenance::default();
     let mut maintenance_scan: Option<MaintenanceScan> = None;
+    let mut diff_task: Option<DiffTask> = None;
     let mut tab = Tab::Updates;
     let tick = Duration::from_millis(50);
     let mut dirty = true;
@@ -235,6 +294,9 @@ async fn main() -> Result<(), Box<dyn Error>> {
         }
         if let Some(scan) = news_scan.as_mut() {
             dirty |= scan.update(&mut app);
+        }
+        if let Some(task) = diff_task.as_mut() {
+            dirty |= task.update(&mut app);
         }
         while event::poll(Duration::ZERO)? {
             dirty = true;
@@ -273,6 +335,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
                                 drop(scan);
                                 (manager, app, scan) = restart(&config);
                                 news_scan = start_news(&config, &mut app);
+                                diff_task = None;
                                 maintenance_scan = Some(MaintenanceScan::start(&config));
                                 maintenance = Maintenance::default();
                                 list = ListState::default();
@@ -292,9 +355,9 @@ async fn main() -> Result<(), Box<dyn Error>> {
                 _ => None,
             };
             // Onay ve hata pencereleri kapalıyken sekme değiştirilebilir.
-            if let Some(next) =
-                next_tab.filter(|_| app.popup.is_none() && !app.errors_open && !app.news_open)
-            {
+            if let Some(next) = next_tab.filter(|_| {
+                app.popup.is_none() && !app.errors_open && !app.news_open && app.diff.is_none()
+            }) {
                 if next != tab {
                     tab = next;
                     list = ListState::default();
@@ -355,6 +418,23 @@ async fn main() -> Result<(), Box<dyn Error>> {
                 }
                 continue;
             }
+            if app.diff.is_some() {
+                match key.code {
+                    KeyCode::Esc | KeyCode::Char('d' | 'q') | KeyCode::Enter => {
+                        app.diff = None;
+                        app.diff_scroll = 0;
+                        diff_task = None;
+                    }
+                    KeyCode::Up | KeyCode::Char('k') => {
+                        app.diff_scroll = app.diff_scroll.saturating_sub(1)
+                    }
+                    KeyCode::Down | KeyCode::Char('j') => {
+                        app.diff_scroll = app.diff_scroll.saturating_add(1)
+                    }
+                    _ => {}
+                }
+                continue;
+            }
             if app.popup.is_some() {
                 match key.code {
                     KeyCode::Esc | KeyCode::Char('n' | 'q') => {
@@ -376,6 +456,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
                             drop(scan);
                             (manager, app, scan) = restart(&config);
                             news_scan = start_news(&config, &mut app);
+                            diff_task = None;
                             if maintenance_scan.is_some() {
                                 maintenance = Maintenance::default();
                                 maintenance_scan = None;
@@ -400,10 +481,33 @@ async fn main() -> Result<(), Box<dyn Error>> {
                     app.news_open = true;
                     app.news_scroll = 0;
                 }
+                KeyCode::Char('d') => match app.current().cloned() {
+                    None => app.message = Some("Fark için önce bir AUR paketi seçin.".into()),
+                    Some(item) if item.source != PackageSource::Aur => {
+                        app.message =
+                            Some("Betik farkı yalnızca AUR paketleri için gösterilir.".into());
+                    }
+                    Some(item) => {
+                        if let Some(provider) = manager
+                            .providers()
+                            .iter()
+                            .find(|provider| provider.name() == tag(item.source))
+                            .cloned()
+                        {
+                            app.diff = Some(DiffState::Loading);
+                            app.diff_title = item.name.clone();
+                            app.diff_scroll = 0;
+                            diff_task = Some(DiffTask::start(provider, item));
+                        } else {
+                            app.message = Some("AUR sağlayıcısı bulunamadı.".into());
+                        }
+                    }
+                },
                 KeyCode::Char('r') => {
                     drop(scan);
                     (manager, app, scan) = restart(&config);
                     news_scan = start_news(&config, &mut app);
+                    diff_task = None;
                     list = ListState::default();
                 }
                 KeyCode::Enter | KeyCode::Char('u') => match app.plan(&manager) {
